@@ -28,6 +28,10 @@ async def deploy(spec: DeploymentSpec, ctx: EngineContext, *, mock: bool) -> tup
         from . import sglang
 
         return await sglang.deploy(spec, ctx)
+    if engine in ("llama_cpp", "llama_cpp_prism"):
+        from . import llamacpp
+
+        return await llamacpp.deploy(spec, ctx)
     if engine == "world_recipe":
         from . import world_engine
 

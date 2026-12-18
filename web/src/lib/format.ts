@@ -93,6 +93,8 @@ export const SOURCE_LABEL: Record<string, string> = {
 /** Display names for the engines the UI lets you pick between. */
 export const ENGINE_LABEL: Record<string, string> = {
   ollama: "Ollama (llama.cpp)",
+  llama_cpp: "llama.cpp",
+  llama_cpp_prism: "llama.cpp · PrismML fork",
   vllm: "vLLM",
   sglang: "SGLang",
   transformers: "Transformers",

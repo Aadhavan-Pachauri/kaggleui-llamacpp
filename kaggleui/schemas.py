@@ -22,7 +22,8 @@ class ModelRef(BaseModel):
     variant: str | None = None
     """GGUF quant (``Q4_K_M``), Ollama tag, or diffusers dtype variant."""
     engine: str
-    """Engine that runs it: ollama, vllm, sglang, transformers, diffusers, diffusers_video, diffusers_world,
+    """Engine that runs it: ollama, vllm, sglang, llama_cpp (llama.cpp), llama_cpp_prism (PrismML's
+    llama.cpp fork), transformers, diffusers, diffusers_video, diffusers_world,
     kokoro, chatterbox, transformers_tts, faster_whisper, transformers_asr, world_recipe, mock."""
 
 

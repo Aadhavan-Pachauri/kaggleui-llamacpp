@@ -8,7 +8,17 @@ URL=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
 WHEEL="${URL##*/}"
 NEW_VERSION=$(echo "$WHEEL" | cut -d- -f2)
 echo "Installing ${WHEEL}"
-pip install -q --disable-pip-version-check "${URL}"
+if [ "${KAGGLEUI_PERSIST:-0}" = "1" ] && [ -d /kaggle/working ]; then
+  # Keep KaggleUI itself (and later its models/runtimes) in the persistent working dir.
+  PKG=/kaggle/working/kaggleui/pkg
+  mkdir -p "$PKG"
+  pip install -q --disable-pip-version-check --upgrade --target "$PKG" "${URL}"
+  SITE=$(python3 -c "import site; print(site.getsitepackages()[0] if hasattr(site, 'getsitepackages') else site.getusersitepackages())")
+  echo "$PKG" > "$SITE/kaggleui-persist.pth"
+  echo "Persistent install in $PKG (set KAGGLEUI_PERSIST=1 so models and runtimes use it too)"
+else
+  pip install -q --disable-pip-version-check "${URL}"
+fi
 
 # If an older KaggleUI server is still running in this session, stop the app but retain its tunnel.
 # Otherwise the notebook's

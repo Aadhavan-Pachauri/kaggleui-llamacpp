@@ -12,7 +12,7 @@ import { FitGauge } from "./meters";
 import { ModelLogo } from "./ModelLogo";
 import { CapabilityTags } from "./CapabilityTags";
 import { effortLabel } from "../lib/capabilities";
-import { Button, Field, Input, Select, Toggle, VerdictTag } from "./ui";
+import { Button, Field, Input, Select, Slider, Toggle, VerdictTag } from "./ui";
 
 export interface ModelChoice {
   item: CatalogItem;
@@ -20,15 +20,7 @@ export interface ModelChoice {
 }
 
 /** Settings that change a model's size or fit, re-checked by the server as they change. */
-const FIT_OPTIONS = ["ctx", "offload", "quantize", "weights"];
-
-const CTX = [2048, 4096, 8192, 16384, 32768, 65536];
-
-/** Selector options: the standard steps up to this model's window, then the window itself. */
-function ctxOptions(max?: number | null): number[] {
-  if (!max) return CTX;
-  return [...CTX.filter((c) => c < max), max];
-}
+const FIT_OPTIONS = ["ctx", "offload", "quantize", "weights", "kv_cache_type", "n_gpu_layers", "parallel"];
 
 /** Engine options shown per modality. Values are merged into spec.options. */
 function EngineOptions({
@@ -43,25 +35,39 @@ function EngineOptions({
   const set = (k: string, v: unknown) => onChange({ ...options, [k]: v === "" ? undefined : v });
   const m = item.modality;
   if (m === "text") {
-    const fallback = Math.min(8192, item.context_length ?? 8192);
+    const maxCtx = item.context_length ?? 131072;
+    const ctxValue = Math.min(Number(options.ctx ?? Math.min(8192, maxCtx)), maxCtx);
+    const ctxStep = ctxValue <= 32768 ? 256 : 1024;
+    const isLlama = item.engine?.startsWith("llama_cpp") ?? false;
+    const n = (v: unknown) => (v === "" || v === undefined ? "" : Number(v));
     return (
       <div className="grid gap-3 sm:grid-cols-2">
-        <Field
-          label="Context length"
-          hint={
-            item.context_length
-              ? `This model supports up to ${tokens(item.context_length)} tokens. Longer context uses more VRAM for the KV cache.`
-              : "Longer context uses more VRAM for the KV cache."
-          }
-        >
-          <Select value={String(options.ctx ?? fallback)} onChange={(e) => set("ctx", Number(e.target.value))}>
-            {ctxOptions(item.context_length).map((c) => (
-              <option key={c} value={c}>
-                {c.toLocaleString()} tokens
-              </option>
-            ))}
-          </Select>
-        </Field>
+        <div className="sm:col-span-2">
+          <Slider
+            label="Context length"
+            value={ctxValue}
+            min={512}
+            max={maxCtx}
+            step={ctxStep}
+            onChange={(v) => set("ctx", v)}
+            format={(v) => `${v.toLocaleString()} tokens`}
+          />
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <Input
+              type="number"
+              min={512}
+              max={maxCtx}
+              step={1}
+              className="h-9 w-36 font-mono"
+              value={ctxValue}
+              onChange={(e) => set("ctx", Math.max(512, Math.min(maxCtx, Number(e.target.value) || 512)))}
+            />
+            <span className="text-[12px] text-fg-3">
+              Any value from 512 to {tokens(maxCtx)}
+              {item.context_length ? ` (this model's window)` : ""}. Longer context uses more VRAM for the KV cache.
+            </span>
+          </div>
+        </div>
         {item.engine === "vllm" && (
           <Field label="GPU memory use" hint="Fraction of VRAM vLLM reserves.">
             <Select value={String(options.gpu_memory_utilization ?? 0.9)} onChange={(e) => set("gpu_memory_utilization", Number(e.target.value))}>
@@ -83,6 +89,133 @@ function EngineOptions({
               ))}
             </Select>
           </Field>
+        )}
+        {isLlama && (
+          <>
+            <Field label="KV cache type" hint="q8_0 roughly halves the KV cache with almost no quality loss; q4_0 quarters it. Needs flash attention.">
+              <Select value={String(options.kv_cache_type ?? "f16")} onChange={(e) => set("kv_cache_type", e.target.value)}>
+                {["f16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"].map((k) => (
+                  <option key={k} value={k}>
+                    {k === "f16" ? "f16 (full precision)" : k}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Flash attention" hint="Faster attention and required for a quantized KV cache.">
+              <Select value={String(options.flash_attn ?? "auto")} onChange={(e) => set("flash_attn", e.target.value)}>
+                <option value="auto">Auto</option>
+                <option value="on">On</option>
+                <option value="off">Off</option>
+              </Select>
+            </Field>
+            <Field label="GPU layers" hint="999 = every layer on the GPU. Lower it to offload layers to RAM and run models bigger than VRAM.">
+              <Input type="number" min={0} max={999} value={n(options.n_gpu_layers)} placeholder="999 (all)" onChange={(e) => set("n_gpu_layers", e.target.value === "" ? "" : Number(e.target.value))} />
+            </Field>
+            <Field label="MoE experts on CPU" hint="Keeps attention on the GPU but expert weights in RAM: slower, yet lets huge MoE models run.">
+              <Input type="number" min={0} value={n(options.n_cpu_moe)} placeholder="0 (all on GPU)" onChange={(e) => set("n_cpu_moe", e.target.value === "" ? "" : Number(e.target.value))} />
+            </Field>
+            <Field label="Concurrency" hint="Parallel request slots. The context window is shared across them.">
+              <Input type="number" min={1} max={32} value={n(options.parallel)} placeholder="1" onChange={(e) => set("parallel", e.target.value === "" ? "" : Number(e.target.value))} />
+            </Field>
+            <Field label="Seed" hint="Fixes sampling randomness. Empty = a fresh seed each launch.">
+              <Input type="number" value={n(options.seed)} placeholder="random" onChange={(e) => set("seed", e.target.value === "" ? "" : Number(e.target.value))} />
+            </Field>
+            <details className="sm:col-span-2 rounded-lg border border-line bg-bg-2/50 px-3 py-2">
+              <summary className="cursor-pointer select-none text-[13px] font-medium text-fg-2">
+                Advanced llama.cpp settings
+              </summary>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <Field label="K cache override" hint="Separate quantization for the key cache. Empty = same as KV cache type.">
+                  <Select value={String(options.kv_cache_type_k ?? "")} onChange={(e) => set("kv_cache_type_k", e.target.value)}>
+                    <option value="">Same as KV cache type</option>
+                    {["f16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"].map((k) => <option key={k} value={k}>{k}</option>)}
+                  </Select>
+                </Field>
+                <Field label="V cache override" hint="Separate quantization for the value cache. Empty = same as KV cache type.">
+                  <Select value={String(options.kv_cache_type_v ?? "")} onChange={(e) => set("kv_cache_type_v", e.target.value)}>
+                    <option value="">Same as KV cache type</option>
+                    {["f16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"].map((k) => <option key={k} value={k}>{k}</option>)}
+                  </Select>
+                </Field>
+                <Field label="Batch size" hint="Tokens per decode batch (prompt processing). Higher uses more VRAM.">
+                  <Input type="number" min={1} value={n(options.batch_size)} placeholder="2048" onChange={(e) => set("batch_size", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Micro-batch size" hint="Smaller micro-batches reduce peak VRAM while loading long prompts.">
+                  <Input type="number" min={1} value={n(options.ubatch_size)} placeholder="512" onChange={(e) => set("ubatch_size", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="CPU threads" hint="Empty = every core. Set it when the CPU is also busy with other work.">
+                  <Input type="number" min={1} value={n(options.threads)} placeholder="all cores" onChange={(e) => set("threads", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Tensor split" hint="Comma-separated share per GPU, e.g. 1,1. Empty = even split.">
+                  <Input value={options.tensor_split ?? ""} placeholder="1,1" onChange={(e) => set("tensor_split", e.target.value || undefined)} />
+                </Field>
+                <Field label="Split mode" hint="How the model is split across GPUs.">
+                  <Select value={String(options.split_mode ?? "")} onChange={(e) => set("split_mode", e.target.value)}>
+                    <option value="">Default (layer)</option>
+                    <option value="layer">Layer</option>
+                    <option value="row">Row</option>
+                    <option value="none">None</option>
+                  </Select>
+                </Field>
+                <Field label="Main GPU" hint="GPU index used for the small tensors. Empty = automatic.">
+                  <Input type="number" min={0} value={n(options.main_gpu)} placeholder="auto" onChange={(e) => set("main_gpu", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="RoPE base frequency" hint="Override the position-encoding base. Empty = from the model. Raise it to extend context.">
+                  <Input type="number" value={n(options.rope_freq_base)} placeholder="model default" onChange={(e) => set("rope_freq_base", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="RoPE scale factor" hint="Position-encoding scale. Empty = from the model.">
+                  <Input type="number" step={0.01} value={n(options.rope_freq_scale)} placeholder="model default" onChange={(e) => set("rope_freq_scale", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Prompt cache reuse" hint="Reuse KV chunks between requests (0 = off). A few hundred is a good start.">
+                  <Input type="number" min={0} value={n(options.cache_reuse)} placeholder="0 (off)" onChange={(e) => set("cache_reuse", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Defrag threshold" hint="Defragment the KV cache when fragmentation passes this fraction. Empty = llama.cpp default.">
+                  <Input type="number" step={0.05} value={n(options.defrag_thold)} placeholder="default" onChange={(e) => set("defrag_thold", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Keep tokens" hint="Tokens kept from the initial prompt when the context is shifted.">
+                  <Input type="number" min={0} value={n(options.keep)} placeholder="0" onChange={(e) => set("keep", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Poll level" hint="Polling level while waiting for work (0–100). Higher = lower latency, more CPU.">
+                  <Input type="number" min={0} max={100} value={n(options.poll)} placeholder="50" onChange={(e) => set("poll", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Process priority" hint="UNIX nice value: negative = higher priority.">
+                  <Input type="number" value={n(options.prio)} placeholder="0" onChange={(e) => set("prio", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="NUMA mode" hint="Memory placement on multi-socket CPUs.">
+                  <Select value={String(options.numa ?? "")} onChange={(e) => set("numa", e.target.value)}>
+                    <option value="">Default</option>
+                    <option value="distribute">Distribute</option>
+                    <option value="isolate">Isolate</option>
+                    <option value="numactl">numactl</option>
+                  </Select>
+                </Field>
+                <Field label="Repeat penalty" hint="Penalize repeated tokens. 1 = off.">
+                  <Input type="number" step={0.05} value={n(options.repeat_penalty)} placeholder="1.1" onChange={(e) => set("repeat_penalty", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Temperature" hint="Default sampling temperature. Requests can override it.">
+                  <Input type="number" step={0.05} value={n(options.temperature)} placeholder="0.8" onChange={(e) => set("temperature", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Top K" hint="Default top-k sampling. Requests can override it.">
+                  <Input type="number" min={0} value={n(options.top_k)} placeholder="40" onChange={(e) => set("top_k", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Top P" hint="Default nucleus sampling. Requests can override it.">
+                  <Input type="number" step={0.01} min={0} max={1} value={n(options.top_p)} placeholder="0.95" onChange={(e) => set("top_p", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Min P" hint="Default min-p sampling. Requests can override it.">
+                  <Input type="number" step={0.01} min={0} max={1} value={n(options.min_p)} placeholder="0.05" onChange={(e) => set("min_p", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <div className="flex flex-col gap-2 sm:col-span-2">
+                  <Toggle checked={options.mlock === true} onChange={(v) => set("mlock", v)} label="Lock model in RAM" hint="mlock: stops the model being swapped out." />
+                  <Toggle checked={options.no_mmap === true} onChange={(v) => set("no_mmap", v)} label="Disable mmap" hint="Loads weights fully into RAM/VRAM instead of memory-mapping." />
+                  <Toggle checked={options.no_kv_offload === true} onChange={(v) => set("no_kv_offload", v)} label="Keep KV cache in RAM" hint="Offloads the KV cache to system RAM: slower, but frees VRAM for huge models." />
+                  <Toggle checked={options.no_context_shift === true} onChange={(v) => set("no_context_shift", v)} label="Disable context shift" hint="Stops llama.cpp from dropping old tokens when a request overflows the context." />
+                  <Toggle checked={options.cont_batching !== false} onChange={(v) => set("cont_batching", v)} label="Continuous batching" hint="Serves new requests while others generate. Disable only if you see instability." />
+                  <Toggle checked={options.warmup !== false} onChange={(v) => set("warmup", v)} label="Warm up after load" hint="Runs a small pass at startup so the first request is fast." />
+                  <Toggle checked={options.metrics === true} onChange={(v) => set("metrics", v)} label="Expose metrics" hint="Adds llama.cpp's Prometheus metrics endpoint." />
+                </div>
+              </div>
+            </details>
+          </>
         )}
       </div>
     );
@@ -225,8 +358,14 @@ export function ModelDetail({
   }, [detail.data]);
 
   const engines = useMemo(() => {
-    if (item.modality === "text" && item.source === "hf" && item.engine !== "ollama")
-      return pool?.tpu ? ["vllm", "transformers"] : ["vllm", "sglang", "transformers"];
+    if (item.modality !== "text") return item.engine ? [item.engine] : [];
+    if (pool?.tpu) return ["vllm", "transformers"];
+    if (item.engine === "ollama") {
+      // Ollama tags stay on Ollama; GGUF repos (HF or attached) can also run on llama.cpp.
+      return item.source === "ollama" ? ["ollama"] : ["ollama", "llama_cpp", "llama_cpp_prism"];
+    }
+    if (item.source === "hf" || item.source === "attached")
+      return ["vllm", "sglang", "llama_cpp", "llama_cpp_prism", "transformers"];
     return item.engine ? [item.engine] : [];
   }, [item, pool?.tpu]);
 
@@ -358,7 +497,7 @@ export function ModelDetail({
         )}
 
         {engines.length > 1 && (
-          <Field label="Engine" hint="vLLM and SGLang are the fast runners (experimental on T4s); Transformers is the safe fallback.">
+          <Field label="Engine" hint="Pick the runtime for this model. llama.cpp is the flexible GGUF runner; PrismML's fork adds ternary/1-bit kernels; vLLM and SGLang are the fast runners; Transformers is the safe fallback.">
             <Select value={engine ?? ""} onChange={(e) => setEngine(e.target.value)}>
               {engines.map((e) => (
                 <option key={e} value={e}>
