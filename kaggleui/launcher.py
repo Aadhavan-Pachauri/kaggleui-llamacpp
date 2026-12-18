@@ -208,7 +208,7 @@ def restart_tunnel(home: str | None = None) -> dict:
             if latest.get("status") == "tunnel_error":
                 break
         time.sleep(0.5)
-    raise RuntimeError(f"The public tunnel didn't connect. Check {paths.logs / 'tunnel-main.log'}.")
+    raise RuntimeError(f"The public tunnel didn't connect. Tunnel log:\n{_tail(paths.logs / 'tunnel-main.log')}")
 
 
 def launch(preset=None, *, block: bool = True, tunnel: str | None = None, port: int | None = None,
@@ -275,6 +275,7 @@ def launch(preset=None, *, block: bool = True, tunnel: str | None = None, port: 
         state = _read_state(paths)
         if state and state.get("status") == "tunnel_error":
             print(_tail(paths.logs / "server.log"))
+            print(_tail(paths.logs / "tunnel-main.log"))
             raise RuntimeError("The public tunnel didn't connect. Run kaggleui.restart_tunnel() to retry.")
         if state and state.get("status") == "running" and state.get("url"):
             break

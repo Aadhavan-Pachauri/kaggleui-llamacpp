@@ -629,6 +629,13 @@ def _write_state(state: AppState, status: str = "running") -> None:
     tmp.replace(path)
 
 
+def _log_tail(path: Path, n: int = 15) -> str:
+    try:
+        return "\n".join(path.read_text(errors="replace").splitlines()[-n:])
+    except OSError:
+        return ""
+
+
 async def _open_main_tunnel(state: AppState) -> bool:
     provider = state.settings.exposure.provider
     await state.tunnels.open("main", state.port, provider)
@@ -636,8 +643,10 @@ async def _open_main_tunnel(state: AppState) -> bool:
     url = await state.tunnels.wait_url("main", timeout=90)
     if not url:
         _write_state(state, "tunnel_error")
+        log = state.paths.logs / "tunnel-main.log"
+        tail = _log_tail(log)
         print("[kaggleui] The public tunnel is not ready. Use kaggleui.restart_tunnel() to retry. "
-              f"Tunnel log: {state.paths.logs / 'tunnel-main.log'}", flush=True)
+              f"Tunnel log: {log}" + (f"\n{tail}" if tail else ""), flush=True)
         return False
     _write_state(state)
     if url and provider != "none":
