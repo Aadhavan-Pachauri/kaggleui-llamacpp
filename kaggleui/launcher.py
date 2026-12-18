@@ -52,7 +52,25 @@ def _alive(pid: int | None) -> bool:
 
 
 def _running(state: dict | None) -> bool:
-    return bool(state) and state.get("status") != "stopped" and _alive(state.get("pid"))
+    if not state or state.get("status") == "stopped" or not _alive(state.get("pid")):
+        return False
+    # A persisted state file can outlive its session, and the OS may reuse the old PID.
+    # Verify the process is really the server we recorded before trusting the state.
+    try:
+        proc = psutil.Process(state["pid"])
+    except psutil.Error:
+        return False
+    started = state.get("process_started_at")
+    if started is not None:
+        try:
+            return abs(proc.create_time() - started) < 0.01
+        except psutil.Error:
+            return False
+    try:
+        cmd = proc.cmdline()
+    except psutil.Error:
+        return True
+    return "kaggleui" in " ".join(cmd) and "serve" in cmd
 
 
 def installed_version() -> str:
