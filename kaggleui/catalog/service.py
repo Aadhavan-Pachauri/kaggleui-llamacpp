@@ -21,6 +21,7 @@ from . import attached, brands, hf, ollama, world
 from .categories import MESH_ENTRIES, audio_category
 from .filters import CatalogFilters
 from .fit import Candidate, Fit, assess, gguf_size, pick_quant, rank, weights_from_safetensors
+from .fit import kv_cache_factor as kv_factor
 from .resolve import ENGINE_LABELS, MODALITY_PIPELINES, resolve_hf
 
 CURATED_PATH = Path(__file__).with_name("curated.yaml")
@@ -660,6 +661,7 @@ class CatalogService:
             min_sm=it.get("min_sm"), components=it.get("components"),
             offload=(it.get("options") or {}).get("offload") if it.get("chosen") else None,
             quantize=(it.get("options") or {}).get("quantize") or None if it.get("chosen") else None,
+            kv_cache_factor=kv_factor(it.get("options") or {}),
         )
 
     def _apply_fit(self, it: dict, hw: HardwareProfile) -> Fit:

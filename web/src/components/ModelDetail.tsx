@@ -20,7 +20,8 @@ export interface ModelChoice {
 }
 
 /** Settings that change a model's size or fit, re-checked by the server as they change. */
-const FIT_OPTIONS = ["ctx", "offload", "quantize", "weights", "kv_cache_type", "n_gpu_layers", "parallel"];
+const FIT_OPTIONS = ["ctx", "offload", "quantize", "weights", "kv_cache_type", "kv_cache_type_k", "kv_cache_type_v",
+  "n_gpu_layers", "n_cpu_moe", "parallel"];
 
 /** Engine options shown per modality. Values are merged into spec.options. */
 function EngineOptions({

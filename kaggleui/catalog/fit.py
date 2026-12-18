@@ -47,6 +47,19 @@ TPU_ENGINES = {"vllm"}
 GPU_HEADROOM = 0.97  # fraction of free VRAM we let a model plan to use
 COMFORT = 0.85  # above this fraction of capacity a fit is "tight"
 
+# Bytes per cached value relative to f16, for llama.cpp's KV cache quant types.
+KV_CACHE_FACTOR = {"f16": 1.0, "q8_0": 0.53, "q5_1": 0.375, "q5_0": 0.34, "q4_1": 0.31,
+                   "q4_0": 0.28, "iq4_nl": 0.28}
+
+
+def kv_cache_factor(options: dict | None) -> float:
+    """Memory factor for the chosen KV cache quantization (K and V averaged when set separately)."""
+    o = options or {}
+    base = str(o.get("kv_cache_type") or "f16")
+    k = str(o.get("kv_cache_type_k") or base)
+    v = str(o.get("kv_cache_type_v") or base)
+    return (KV_CACHE_FACTOR.get(k, 1.0) + KV_CACHE_FACTOR.get(v, 1.0)) / 2
+
 
 @dataclass
 class Candidate:
@@ -69,6 +82,7 @@ class Candidate:
     components: dict[str, int] | None = None  # diffusers: bytes per pipeline component (as stored)
     offload: str | None = None  # diffusers memory mode the user chose: none | model | sequential; None = auto
     quantize: str | None = None  # diffusers: "nf4"
+    kv_cache_factor: float = 1.0  # KV cache quantization: 1.0 = f16, 0.53 = q8_0, 0.28 = q4_0
 
 
 @dataclass
@@ -120,7 +134,7 @@ def runtime_vram(c: Candidate) -> int | None:
     m = c.modality
     if m == "text":
         p_b = (c.params or w / 0.6) / 1e9
-        kv_per_token = 40_000 * max(p_b, 0.1) ** 0.6  # ≈128 KB/token for an 8B GQA model
+        kv_per_token = 40_000 * max(p_b, 0.1) ** 0.6 * c.kv_cache_factor  # ≈128 KB/token for an 8B GQA model
         return int(w + kv_per_token * c.ctx + 0.7 * GB)
     if m == "image":
         return int(w * 1.15 + 1.2 * GB)

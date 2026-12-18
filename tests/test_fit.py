@@ -1,4 +1,16 @@
-from kaggleui.catalog.fit import Candidate, Fit, assess, gguf_size, pick_quant, rank, weights_from_safetensors
+from dataclasses import replace
+
+from kaggleui.catalog.fit import (
+    Candidate,
+    Fit,
+    assess,
+    gguf_size,
+    kv_cache_factor,
+    pick_quant,
+    rank,
+    runtime_vram,
+    weights_from_safetensors,
+)
 from kaggleui.util import GB
 
 
@@ -156,3 +168,17 @@ def test_size_helpers():
     assert weights_from_safetensors({"BF16": 1_000}) == 2_000
     assert weights_from_safetensors({"F32": 1_000}) == 2_000  # loaded as fp16
     assert weights_from_safetensors({"I8": 1_000, "F16": 10}) == 1_020
+
+
+def test_kv_cache_quantization_lowers_vram():
+    c = text(5.2, 8, engine="llama_cpp", ctx=32768)
+    full = runtime_vram(c)
+    q8 = runtime_vram(replace(c, kv_cache_factor=kv_cache_factor({"kv_cache_type": "q8_0"})))
+    q4 = runtime_vram(replace(c, kv_cache_factor=kv_cache_factor({"kv_cache_type": "q4_0"})))
+    assert q4 < q8 < full
+
+
+def test_kv_cache_factor_reads_k_and_v_overrides():
+    assert kv_cache_factor(None) == 1.0
+    assert kv_cache_factor({"kv_cache_type": "q8_0"}) == 0.53
+    assert kv_cache_factor({"kv_cache_type": "q8_0", "kv_cache_type_v": "q4_0"}) == (0.53 + 0.28) / 2
