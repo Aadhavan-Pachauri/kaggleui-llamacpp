@@ -138,7 +138,7 @@ export const api = {
   trainStop: (id: string) => request(`/_kui/api/train/${id}/stop`, { method: "POST" }),
   trainLogs: (id: string) => request<{ lines: string[] }>(`/_kui/api/train/${id}/logs`),
   trainDatasetSearch: (q: string) =>
-    request<{ datasets: { id: string; downloads: number; likes: number }[] }>(
+    request<{ datasets: { id: string; downloads: number; likes: number; tags?: string[]; splits?: Record<string, number> }[] }>(
       `/_kui/api/train/datasets/search?q=${encodeURIComponent(q)}`),
 };
 

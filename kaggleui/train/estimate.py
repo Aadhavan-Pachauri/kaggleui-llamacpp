@@ -109,14 +109,26 @@ async def fetch_model_params_b(model_id: str) -> float | None:
 
 
 async def search_datasets(query: str, limit: int = 20) -> list[dict]:
-    """Search public Hugging Face datasets (id, downloads, likes) for the dataset picker."""
+    """Search public Hugging Face datasets (id, downloads, likes, tags, split sizes)."""
     try:
         async with httpx.AsyncClient(timeout=20) as c:
             r = await c.get("https://huggingface.co/api/datasets",
-                            params={"search": query, "limit": limit, "sort": "downloads", "direction": -1})
+                            params={"search": query, "limit": limit, "sort": "downloads",
+                                    "direction": -1, "full": "true"})
             if r.status_code != 200:
                 return []
-            return [{"id": d.get("id"), "downloads": d.get("downloads") or 0, "likes": d.get("likes") or 0}
-                    for d in r.json() if d.get("id")]
+            out = []
+            for d in r.json():
+                if not d.get("id"):
+                    continue
+                splits: dict[str, int] = {}
+                for cfg in (d.get("cardData") or {}).get("dataset_info") or []:
+                    for name, info in (cfg.get("splits") or {}).items():
+                        if isinstance(info, dict) and isinstance(info.get("num_examples"), int):
+                            splits[name] = splits.get(name, 0) + info["num_examples"]
+                out.append({"id": d.get("id"), "downloads": d.get("downloads") or 0,
+                            "likes": d.get("likes") or 0, "tags": (d.get("tags") or [])[:6],
+                            "splits": splits})
+            return out
     except (httpx.HTTPError, ValueError):
         return []

@@ -1,17 +1,27 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Calculator, GraduationCap, Loader, Play, Rocket, Scissors, Square } from "lucide-react";
-import { useState } from "react";
+import { ArrowLeft, ArrowRight, Calculator, Check, Database, GraduationCap, Loader, Play, Rocket, Scissors, Square } from "lucide-react";
+import { useMemo, useState } from "react";
 
 import { Button, Field, Input, Select, Toggle } from "../components/ui";
 import { api } from "../lib/api";
 import { useDebounced } from "../lib/hooks";
-import { cx, duration } from "../lib/format";
-import type { TrainJob } from "../lib/types";
+import { useLive } from "../lib/live";
+import { bytes, cx, duration, params as paramsLabel } from "../lib/format";
+import type { CatalogItem, TrainJob } from "../lib/types";
 
 const QUANT_TARGETS = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "Q2_K", "F16"];
 const PRISM_QUANT_TARGETS = ["PQ2_0", "PTQ1_0"];
+const TRAINABLE_ENGINES = new Set(["vllm", "sglang", "transformers"]);
+const GGUF_ENGINES = new Set(["ollama", "llama_cpp", "llama_cpp_prism"]);
 
 const num = (v: string) => (v === "" ? undefined : Number(v));
+const errText = (e: unknown) => (e instanceof Error ? e.message : "Request failed");
+
+interface PickedModel {
+  base: string;
+  label: string;
+  detail: string;
+}
 
 function JobCard({ job }: { job: TrainJob }) {
   const qc = useQueryClient();
@@ -82,15 +92,95 @@ function JobCard({ job }: { job: TrainJob }) {
   );
 }
 
+function trainableVerdict(engine: string | null, base: string): { ok: boolean; reason: string } {
+  if (base.toLowerCase().endsWith(".gguf"))
+    return { ok: false, reason: "GGUF files can't be trained. Pick the safetensors repo of this model instead." };
+  if (engine && GGUF_ENGINES.has(engine))
+    return { ok: false, reason: "This is a GGUF/Ollama artifact. Training needs the full-precision safetensors repo." };
+  if (engine && !TRAINABLE_ENGINES.has(engine))
+    return { ok: false, reason: `The ${engine} runner can't train this format.` };
+  return { ok: true, reason: "" };
+}
+
 export default function Train() {
   const qc = useQueryClient();
+  const { overview } = useLive();
   const jobs = useQuery({ queryKey: ["train"], queryFn: api.trainJobs, refetchInterval: 2000 });
+  const [step, setStep] = useState(0);
 
-  // Fine-tune form
-  const [baseModel, setBaseModel] = useState("Qwen/Qwen2.5-7B-Instruct");
-  const [datasetId, setDatasetId] = useState("");
-  const [datasetPath, setDatasetPath] = useState("");
+  // Step 1: model
+  const [modelTab, setModelTab] = useState<"hf" | "machine">("hf");
+  const [hfQuery, setHfQuery] = useState("");
+  const [picked, setPicked] = useState<PickedModel | null>(null);
+  const [modelHint, setModelHint] = useState("");
+  const debouncedHf = useDebounced(hfQuery, 400);
+  const hfResults = useQuery({
+    queryKey: ["train-models", debouncedHf],
+    queryFn: () => api.search({ modality: "text", q: debouncedHf, live: true, limit: 30 }),
+    enabled: step === 0 && modelTab === "hf" && debouncedHf.trim().length >= 2,
+  });
+  const attached = useQuery({
+    queryKey: ["train-attached"],
+    queryFn: () => api.search({ modality: "text", source: "attached", live: false, limit: 50 }),
+    enabled: step === 0 && modelTab === "machine",
+  });
+  const imports = useQuery({
+    queryKey: ["imports"],
+    queryFn: api.modelImports,
+    enabled: step === 0 && modelTab === "machine",
+  });
+  const deployments = (overview?.deployments ?? []).filter((d) => d.spec.modality === "text");
+
+  const pickCatalog = (item: CatalogItem) => {
+    const verdict = trainableVerdict(item.engine, item.id);
+    if (!verdict.ok) {
+      setModelHint(verdict.reason);
+      if (item.abliterate_source)
+        setModelHint(`${verdict.reason} The full-precision repo is ${item.abliterate_source} — search for it above.`);
+      return;
+    }
+    setModelHint("");
+    setPicked({
+      base: item.id, label: item.name,
+      detail: [item.id, item.params ? paramsLabel(item.params) : null, item.size ? bytes(item.size) : null, item.engine_label ?? item.engine]
+        .filter(Boolean).join(" · "),
+    });
+  };
+
+  const pickPath = (path: string, label: string, engine: string | null) => {
+    const verdict = trainableVerdict(engine, path);
+    if (!verdict.ok) { setModelHint(verdict.reason); return; }
+    setModelHint("");
+    setPicked({ base: path, label, detail: path });
+  };
+
+  const findSafetensors = (item: CatalogItem) => {
+    const stem = item.id.replace(/[-_ ]*gguf$/i, "").replace(/[-_ ]*GGUF$/i, "");
+    setModelTab("hf");
+    setHfQuery(stem.split("/").pop() ?? stem);
+    setModelHint(`Showing safetensors matches for “${stem}”. Pick the non-GGUF repo to train.`);
+  };
+
+  // Step 2: dataset
   const [dsQuery, setDsQuery] = useState("");
+  const [pickedDs, setPickedDs] = useState<{ id: string; splits?: Record<string, number> } | null>(null);
+  const [split, setSplit] = useState("train");
+  const [manual, setManual] = useState(false);
+  const [manualId, setManualId] = useState("");
+  const [manualPath, setManualPath] = useState("");
+  const debouncedDs = useDebounced(dsQuery, 400);
+  const dsResults = useQuery({
+    queryKey: ["ds-search", debouncedDs],
+    queryFn: () => api.trainDatasetSearch(debouncedDs),
+    enabled: step === 1 && debouncedDs.trim().length >= 2,
+  });
+  const datasetReady = manual ? !!(manualId.trim() || manualPath.trim()) : !!pickedDs?.id;
+  const splitOptions = useMemo(() => {
+    const keys = Object.keys(pickedDs?.splits ?? {});
+    return keys.length ? keys : ["train"];
+  }, [pickedDs]);
+
+  // Step 3: settings
   const [method, setMethod] = useState<"full" | "lora" | "qlora">("qlora");
   const [backend, setBackend] = useState("auto");
   const [epochs, setEpochs] = useState("1");
@@ -99,31 +189,20 @@ export default function Train() {
   const [seqLen, setSeqLen] = useState("2048");
   const [batchSize, setBatchSize] = useState("1");
   const [gradAccum, setGradAccum] = useState("8");
-  const [rows, setRows] = useState("");
   const [outputFormat, setOutputFormat] = useState<"adapter" | "merged" | "gguf">("gguf");
   const [quant, setQuant] = useState("Q4_K_M");
   const [packing, setPacking] = useState(true);
   const [estimate, setEstimate] = useState<Awaited<ReturnType<typeof api.trainEstimate>> | null>(null);
-
-  // Quantize form
-  const [qSource, setQSource] = useState("");
-  const [qVariant, setQVariant] = useState("");
-  const [qTarget, setQTarget] = useState("Q4_K_M");
-
-  const debouncedQ = useDebounced(dsQuery, 400);
-  const dsResults = useQuery({
-    queryKey: ["ds-search", debouncedQ],
-    queryFn: () => api.trainDatasetSearch(debouncedQ),
-    enabled: debouncedQ.trim().length >= 2,
-  });
-
-  const errText = (e: unknown) => (e instanceof Error ? e.message : "Request failed");
   const [ftError, setFtError] = useState("");
-  const [qError, setQError] = useState("");
+
+  const datasetBody = () => manualPath.trim() && !manualId.trim()
+    ? { path: manualPath.trim() }
+    : { id: (manual ? manualId.trim() : pickedDs?.id ?? ""), split };
+  const datasetIdForEstimate = manual ? manualId.trim() : pickedDs?.id ?? "";
 
   const runEstimate = useMutation({
     mutationFn: () => api.trainEstimate({
-      base_model: baseModel, dataset_id: datasetId || undefined, rows: num(rows),
+      base_model: picked?.base, dataset_id: datasetIdForEstimate || undefined,
       method, epochs: num(epochs) ?? 1, seq_len: num(seqLen) ?? 2048,
       batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
     }),
@@ -131,25 +210,43 @@ export default function Train() {
     onError: (e) => { setFtError(errText(e)); setEstimate(null); },
   });
 
-  const finetuneBody = () => ({
-    base_model: baseModel.trim(), method, backend,
-    dataset: datasetPath.trim() ? { path: datasetPath.trim() } : { id: datasetId.trim(), split: "train" },
-    epochs: num(epochs) ?? 1, lr: num(lr), rank: num(rank) ?? 16,
-    seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
-    packing, output_format: outputFormat, ...(outputFormat === "gguf" ? { quant } : {}),
-  });
-
   const launchFinetune = useMutation({
-    mutationFn: () => api.trainFinetune(finetuneBody()),
+    mutationFn: () => api.trainFinetune({
+      base_model: picked?.base ?? "", method, backend, dataset: datasetBody(),
+      epochs: num(epochs) ?? 1, lr: num(lr), rank: num(rank) ?? 16,
+      seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
+      packing, output_format: outputFormat, ...(outputFormat === "gguf" ? { quant } : {}),
+    }),
     onSuccess: () => { setFtError(""); qc.invalidateQueries({ queryKey: ["train"] }); },
     onError: (e) => setFtError(errText(e)),
   });
 
+  // Standalone quantize
+  const [qSource, setQSource] = useState("");
+  const [qVariant, setQVariant] = useState("");
+  const [qTarget, setQTarget] = useState("Q4_K_M");
+  const [qError, setQError] = useState("");
   const launchQuantize = useMutation({
     mutationFn: () => api.trainQuantize({ source: qSource.trim(), variant: qVariant.trim() || undefined, target_quant: qTarget }),
     onSuccess: () => { setQError(""); qc.invalidateQueries({ queryKey: ["train"] }); },
     onError: (e) => setQError(errText(e)),
   });
+
+  const steps = ["Model", "Dataset", "Settings", "Review & launch"];
+  const canNext = step === 0 ? !!picked : step === 1 ? datasetReady : true;
+
+  const modelRow = (key: string, title: string, sub: string, badge: string | null, onClick: () => void, active: boolean) => (
+    <button key={key} type="button" onClick={onClick}
+      className={cx("flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors",
+        active ? "border-signal bg-signal-soft" : "border-line hover:border-line-2")}>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13.5px] font-medium">{title}</span>
+        <span className="block truncate font-mono text-[11.5px] text-fg-3">{sub}</span>
+      </span>
+      {badge && <span className="shrink-0 rounded-[5px] bg-panel-3 px-1.5 py-px text-[11px] text-fg-2">{badge}</span>}
+      {active && <Check className="size-4 shrink-0 text-signal" />}
+    </button>
+  );
 
   return (
     <div className="space-y-6 p-5 sm:p-6">
@@ -159,19 +256,164 @@ export default function Train() {
           <h1 className="display text-[26px] leading-tight">Train &amp; quantize</h1>
         </div>
         <p className="mt-1 max-w-2xl text-[13.5px] text-fg-2">
-          Fine-tune any Hugging Face model (full, LoRA or QLoRA) on a Hugging Face dataset or a local JSONL file,
-          with a time/memory estimate before you commit. Finish by merging and quantizing to GGUF — including
-          PrismML&apos;s PQ2_0/PTQ1_0 quants for Bonsai-class models — then deploy the result in one click.
+          Pick a model, pick a dataset, tune the settings — with a time estimate before anything runs.
+          Finish with GGUF quantization (including PrismML&apos;s PQ2_0/PTQ1_0 for Bonsai-class models) and deploy in one click.
         </p>
       </div>
 
-      <div className="grid gap-6 xl:grid-cols-2">
+      <ol className="flex flex-wrap gap-2" aria-label="Training steps">
+        {steps.map((label, i) => (
+          <li key={label}>
+            <button type="button" onClick={() => setStep(i)} disabled={i > step && !(i === 1 && picked) && !(i >= 2 && picked && datasetReady)}
+              className={cx("inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-[12.5px]",
+                i === step ? "border-signal bg-signal-soft text-fg" : "border-line text-fg-2 hover:border-line-2 disabled:opacity-50")}>
+              <span className={cx("grid size-5 place-items-center rounded-full text-[11px] font-semibold",
+                i < step || (i === 0 && picked) || (i === 1 && datasetReady) ? "bg-signal text-signal-ink" : "bg-panel-3 text-fg-2")}>
+                {i < step ? <Check className="size-3" /> : i + 1}
+              </span>
+              {label}
+            </button>
+          </li>
+        ))}
+      </ol>
+
+      {step === 0 && (
         <section className="rounded-xl border border-line bg-bg-2 p-4">
-          <h2 className="readout mb-3">Fine-tune</h2>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <h2 className="readout">1 · Choose the base model</h2>
+            <div className="ml-auto flex gap-1">
+              <Button size="sm" variant={modelTab === "hf" ? "primary" : "ghost"} onClick={() => setModelTab("hf")}>Browse Hugging Face</Button>
+              <Button size="sm" variant={modelTab === "machine" ? "primary" : "ghost"} onClick={() => setModelTab("machine")}>On this machine</Button>
+            </div>
+          </div>
+          {picked && (
+            <div className="mb-3 flex items-center gap-2 rounded-lg border border-signal/40 bg-signal-soft px-3 py-2 text-[13px]">
+              <Check className="size-4 text-signal" />
+              <span className="font-medium">{picked.label}</span>
+              <span className="min-w-0 truncate font-mono text-[12px] text-fg-2">{picked.detail}</span>
+              <button type="button" className="ml-auto text-[12px] text-fg-2 underline underline-offset-2" onClick={() => setPicked(null)}>Change</button>
+            </div>
+          )}
+          {modelHint && <p className="mb-3 text-[13px] text-tight">{modelHint}</p>}
+          {modelTab === "hf" ? (
+            <div className="space-y-3">
+              <Input value={hfQuery} onChange={(e) => setHfQuery(e.target.value)} placeholder="Search models on Hugging Face… (e.g. Qwen2.5 7B Instruct)" />
+              {hfResults.isFetching && !hfResults.data && <p className="flex items-center gap-2 text-[13px] text-fg-3"><Loader className="size-4 animate-spin" /> Searching…</p>}
+              <div className="max-h-[420px] space-y-1.5 overflow-y-auto pr-1 scroll-thin">
+                {(hfResults.data?.items ?? []).map((item) => {
+                  const verdict = trainableVerdict(item.engine, item.id);
+                  return (
+                    <div key={item.key}>
+                      {modelRow(item.key, item.name,
+                        [item.id, item.params ? paramsLabel(item.params) : null, item.size ? bytes(item.size) : null].filter(Boolean).join(" · "),
+                        verdict.ok ? (item.engine_label ?? item.engine) : "GGUF — can't train",
+                        () => pickCatalog(item),
+                        picked?.base === item.id)}
+                      {!verdict.ok && (
+                        <div className="mt-1 flex flex-wrap items-center gap-2 pl-3 text-[12px] text-fg-3">
+                          <span>{verdict.reason}</span>
+                          <button type="button" className="font-medium text-signal underline underline-offset-2" onClick={() => findSafetensors(item)}>
+                            Find the safetensors version
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {debouncedHf.trim().length >= 2 && hfResults.data?.items.length === 0 && !hfResults.isFetching && (
+                  <p className="text-[13px] text-fg-3">No models found for “{debouncedHf}”.</p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              <div>
+                <div className="readout mb-2">Downloaded / attached on this machine</div>
+                <div className="space-y-1.5">
+                  {(attached.data?.items ?? []).map((item) => modelRow(
+                    item.key, item.name, item.id,
+                    item.engine_label ?? item.engine,
+                    () => pickCatalog(item), picked?.base === item.id))}
+                  {deployments.map((d) => modelRow(
+                    d.id, d.spec.model.id, `${d.spec.model.source} · ${d.spec.model.engine} · ${d.status}`,
+                    d.spec.model.engine,
+                    () => pickPath(d.spec.model.id, d.spec.model.id, d.spec.model.engine),
+                    picked?.base === d.spec.model.id))}
+                  {!(attached.data?.items.length) && deployments.length === 0 && !attached.isFetching && (
+                    <p className="text-[13px] text-fg-3">Nothing attached or deployed yet. Models you download or attach to the notebook appear here.</p>
+                  )}
+                </div>
+              </div>
+              <div>
+                <div className="readout mb-2">Imported downloads</div>
+                <div className="space-y-1.5">
+                  {(imports.data ?? []).filter((j) => j.status === "complete").flatMap((j) =>
+                    j.models.map((m) => modelRow(
+                      `${j.id}:${m.path}`, m.name, m.path,
+                      m.engine,
+                      () => pickPath(m.path, m.name, m.engine),
+                      picked?.base === m.path)))}
+                  {(imports.data ?? []).filter((j) => j.status === "complete").length === 0 && (
+                    <p className="text-[13px] text-fg-3">No completed imports. Use Imports to download a model first.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {step === 1 && (
+        <section className="rounded-xl border border-line bg-bg-2 p-4">
+          <h2 className="readout mb-3 flex items-center gap-2"><Database className="size-4" /> 2 · Choose the dataset</h2>
+          {pickedDs && !manual && (
+            <div className="mb-3 rounded-lg border border-signal/40 bg-signal-soft px-3 py-2 text-[13px]">
+              <span className="font-mono">{pickedDs.id}</span>
+              {pickedDs.splits?.[split] ? <span className="ml-2 font-mono text-[12px] text-fg-2">{pickedDs.splits[split].toLocaleString()} rows in {split}</span> : null}
+            </div>
+          )}
+          <div className="space-y-3">
+            <Input value={dsQuery} onChange={(e) => { setDsQuery(e.target.value); setManual(false); }} placeholder="Search datasets on Hugging Face… (e.g. alpaca, dolly, open-instruct)" />
+            {dsResults.isFetching && !dsResults.data && <p className="flex items-center gap-2 text-[13px] text-fg-3"><Loader className="size-4 animate-spin" /> Searching…</p>}
+            <div className="max-h-[380px] space-y-1.5 overflow-y-auto pr-1 scroll-thin">
+              {(dsResults.data?.datasets ?? []).map((d) => modelRow(
+                d.id, d.id,
+                [d.splits?.train ? `${d.splits.train.toLocaleString()} train rows` : null,
+                 `${d.downloads.toLocaleString()} downloads`, ...(d.tags ?? [])].filter(Boolean).join(" · "),
+                null,
+                () => { setPickedDs({ id: d.id, splits: d.splits }); setSplit(d.splits?.train ? "train" : (Object.keys(d.splits ?? {})[0] ?? "train")); setManual(false); },
+                pickedDs?.id === d.id))}
+              {debouncedDs.trim().length >= 2 && dsResults.data?.datasets.length === 0 && !dsResults.isFetching && (
+                <p className="text-[13px] text-fg-3">No datasets found for “{debouncedDs}”.</p>
+              )}
+            </div>
+            {pickedDs && !manual && (
+              <Field label="Split" hint="The part of the dataset used for training.">
+                <Select value={split} onChange={(e) => setSplit(e.target.value)}>
+                  {splitOptions.map((s) => <option key={s} value={s}>{s}{pickedDs.splits?.[s] ? ` (${pickedDs.splits[s].toLocaleString()} rows)` : ""}</option>)}
+                </Select>
+              </Field>
+            )}
+            <div>
+              <button type="button" className="text-[12.5px] text-fg-2 underline underline-offset-2" onClick={() => setManual(!manual)}>
+                {manual ? "Hide manual entry" : "Enter a dataset ID or local file manually"}
+              </button>
+              {manual && (
+                <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                  <Field label="Dataset ID (Hugging Face)"><Input value={manualId} onChange={(e) => setManualId(e.target.value)} placeholder="owner/dataset" className="font-mono" /></Field>
+                  <Field label="…or local JSONL path"><Input value={manualPath} onChange={(e) => setManualPath(e.target.value)} placeholder="/kaggle/input/data.jsonl" className="font-mono" /></Field>
+                </div>
+              )}
+            </div>
+            <p className="text-[12px] text-fg-3">Works with text, prompt/completion, instruction/output, or chat messages columns. The worker downloads the dataset automatically.</p>
+          </div>
+        </section>
+      )}
+
+      {step === 2 && (
+        <section className="rounded-xl border border-line bg-bg-2 p-4">
+          <h2 className="readout mb-3">3 · Training settings</h2>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Base model (HF repo or local path)" hint="Full-precision safetensors repo. GGUF-only repos can't be trained directly; quantize their trained base instead.">
-              <Input value={baseModel} onChange={(e) => setBaseModel(e.target.value)} placeholder="Qwen/Qwen2.5-7B-Instruct" className="font-mono" />
-            </Field>
             <Field label="Method" hint="QLoRA trains a 4-bit-frozen base: fits big models on a T4. Full needs ~16 bytes/param of VRAM.">
               <Select value={method} onChange={(e) => setMethod(e.target.value as typeof method)}>
                 <option value="qlora">QLoRA (4-bit base + adapter)</option>
@@ -179,27 +421,6 @@ export default function Train() {
                 <option value="full">Full fine-tune</option>
               </Select>
             </Field>
-            <div className="sm:col-span-2">
-              <Field label="Dataset (Hugging Face)" hint="Search public datasets, or type an id like `mlabonne/guanaco` below. Needs text, prompt/completion, instruction/output, or messages columns.">
-                <div className="space-y-2">
-                  <Input value={dsQuery} onChange={(e) => setDsQuery(e.target.value)} placeholder="Search datasets…" />
-                  {dsResults.data && (
-                    <div className="max-h-36 space-y-1 overflow-auto scroll-thin">
-                      {dsResults.data.datasets.map((d) => (
-                        <button key={d.id} type="button" onClick={() => setDatasetId(d.id)}
-                          className="flex w-full items-center gap-2 rounded-lg border border-line px-2.5 py-1.5 text-left font-mono text-[12px] hover:border-line-2">
-                          <span className="flex-1 truncate">{d.id}</span>
-                          <span className="text-fg-3">{d.downloads.toLocaleString()} dl</span>
-                        </button>
-                      ))}
-                      {dsResults.data.datasets.length === 0 && <p className="text-[12px] text-fg-3">No datasets found.</p>}
-                    </div>
-                  )}
-                  <Input value={datasetId} onChange={(e) => setDatasetId(e.target.value)} placeholder="Dataset id (or use the search above)" className="font-mono" />
-                  <Input value={datasetPath} onChange={(e) => setDatasetPath(e.target.value)} placeholder="…or local JSONL path (overrides id)" className="font-mono" />
-                </div>
-              </Field>
-            </div>
             <Field label="Backend" hint="Auto uses Unsloth when available (~2× faster, less VRAM), otherwise the HF Trainer.">
               <Select value={backend} onChange={(e) => setBackend(e.target.value)}>
                 <option value="auto">Auto (Unsloth if installed)</option>
@@ -232,17 +453,29 @@ export default function Train() {
             <Field label="Seq length"><Input type="number" min={128} step={128} value={seqLen} onChange={(e) => setSeqLen(e.target.value)} /></Field>
             <Field label="Batch size (per GPU)"><Input type="number" min={1} value={batchSize} onChange={(e) => setBatchSize(e.target.value)} /></Field>
             <Field label="Grad accumulation"><Input type="number" min={1} value={gradAccum} onChange={(e) => setGradAccum(e.target.value)} /></Field>
-            <Field label="Dataset rows (estimate)" hint="Leave empty to look up the size on Hugging Face."><Input type="number" min={1} value={rows} onChange={(e) => setRows(e.target.value)} placeholder="auto" /></Field>
             <div className="flex items-end pb-1">
               <Toggle checked={packing} onChange={setPacking} label="Pack sequences" hint="Concatenates short examples: much faster, no padding waste." />
             </div>
           </div>
+        </section>
+      )}
+
+      {step === 3 && (
+        <section className="rounded-xl border border-line bg-bg-2 p-4">
+          <h2 className="readout mb-3">4 · Review &amp; launch</h2>
+          <dl className="grid gap-x-6 gap-y-2 text-[13.5px] sm:grid-cols-[180px_1fr]">
+            <dt className="text-fg-3">Base model</dt><dd className="break-all font-mono text-[12.5px]">{picked?.base}</dd>
+            <dt className="text-fg-3">Dataset</dt><dd className="break-all font-mono text-[12.5px]">{manualPath.trim() && !manualId.trim() ? manualPath : `${datasetIdForEstimate} · ${split}`}</dd>
+            <dt className="text-fg-3">Method</dt><dd>{method} · {backend} backend</dd>
+            <dt className="text-fg-3">Run</dt><dd>{epochs} epoch(s) · lr {lr || "auto"} · seq {seqLen} · batch {batchSize}×{gradAccum}{packing ? " · packed" : ""}</dd>
+            <dt className="text-fg-3">Output</dt><dd>{outputFormat}{outputFormat === "gguf" ? ` (${quant})` : ""}</dd>
+          </dl>
           {ftError && <p className="mt-3 text-[13px] text-worst">{ftError}</p>}
           <div className="mt-4 flex flex-wrap gap-2">
             <Button variant="outline" onClick={() => runEstimate.mutate()} disabled={runEstimate.isPending}>
               {runEstimate.isPending ? <Loader className="size-4 animate-spin" /> : <Calculator className="size-4" />} Estimate time
             </Button>
-            <Button variant="primary" onClick={() => launchFinetune.mutate()} disabled={launchFinetune.isPending || !baseModel.trim()}>
+            <Button variant="primary" onClick={() => launchFinetune.mutate()} disabled={launchFinetune.isPending || !picked}>
               {launchFinetune.isPending ? <Loader className="size-4 animate-spin" /> : <Play className="size-4" />} Start fine-tune
             </Button>
           </div>
@@ -267,41 +500,17 @@ export default function Train() {
             </div>
           )}
         </section>
+      )}
 
-        <section className="rounded-xl border border-line bg-bg-2 p-4">
-          <h2 className="readout mb-3 flex items-center gap-2"><Scissors className="size-4" /> Quantize a big model</h2>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="sm:col-span-2">
-              <Field label="Source" hint="HF repo (safetensors or GGUF) or a local file/folder path.">
-                <Input value={qSource} onChange={(e) => setQSource(e.target.value)} placeholder="unsloth/Qwen2.5-7B-Instruct-GGUF  or  /kaggle/input/model.gguf" className="font-mono" />
-              </Field>
-            </div>
-            <Field label="Source quant (GGUF repos)" hint="Which GGUF file to requantize. Empty = first file.">
-              <Input value={qVariant} onChange={(e) => setQVariant(e.target.value)} placeholder="Q8_0" className="font-mono" />
-            </Field>
-            <Field label="Target quant" hint="PQ2_0/PTQ1_0 use the PrismML fork's quantizer and run on its engine.">
-              <Select value={qTarget} onChange={(e) => setQTarget(e.target.value)}>
-                <optgroup label="llama.cpp">
-                  {QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
-                </optgroup>
-                <optgroup label="PrismML fork (ternary)">
-                  {PRISM_QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
-                </optgroup>
-              </Select>
-            </Field>
-          </div>
-          {qError && <p className="mt-3 text-[13px] text-worst">{qError}</p>}
-          <div className="mt-4">
-            <Button variant="primary" onClick={() => launchQuantize.mutate()} disabled={launchQuantize.isPending || !qSource.trim()}>
-              {launchQuantize.isPending ? <Loader className="size-4 animate-spin" /> : <Scissors className="size-4" />} Quantize now
-            </Button>
-          </div>
-          <p className="mt-3 text-[12px] leading-relaxed text-fg-3">
-            Safetensors sources are converted to GGUF first, then quantized — the output lands in this
-            session&apos;s persistent home and can be deployed immediately. Requantizing an existing GGUF
-            (e.g. Q8_0 → Q3_K_M to fit a T4) uses the same path.
-          </p>
-        </section>
+      <div className="flex items-center justify-between">
+        <Button variant="outline" onClick={() => setStep(Math.max(0, step - 1))} disabled={step === 0}>
+          <ArrowLeft className="size-4" /> Back
+        </Button>
+        {step < 3 && (
+          <Button variant="primary" onClick={() => setStep(step + 1)} disabled={!canNext}>
+            Continue <ArrowRight className="size-4" />
+          </Button>
+        )}
       </div>
 
       <section>
@@ -315,6 +524,41 @@ export default function Train() {
         ) : (
           <p className="text-[13px] text-fg-3">No training or quantization jobs yet. Estimates, progress, loss and ETA appear here live.</p>
         )}
+      </section>
+
+      <section className="rounded-xl border border-line bg-bg-2 p-4">
+        <h2 className="readout mb-3 flex items-center gap-2"><Scissors className="size-4" /> Quantize a big model</h2>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <Field label="Source" hint="HF repo (safetensors or GGUF) or a local file/folder path.">
+              <Input value={qSource} onChange={(e) => setQSource(e.target.value)} placeholder="unsloth/Qwen2.5-7B-Instruct-GGUF  or  /kaggle/input/model.gguf" className="font-mono" />
+            </Field>
+          </div>
+          <Field label="Source quant (GGUF repos)" hint="Which GGUF file to requantize. Empty = first file.">
+            <Input value={qVariant} onChange={(e) => setQVariant(e.target.value)} placeholder="Q8_0" className="font-mono" />
+          </Field>
+          <Field label="Target quant" hint="PQ2_0/PTQ1_0 use the PrismML fork's quantizer and run on its engine.">
+            <Select value={qTarget} onChange={(e) => setQTarget(e.target.value)}>
+              <optgroup label="llama.cpp">
+                {QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
+              </optgroup>
+              <optgroup label="PrismML fork (ternary)">
+                {PRISM_QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
+              </optgroup>
+            </Select>
+          </Field>
+        </div>
+        {qError && <p className="mt-3 text-[13px] text-worst">{qError}</p>}
+        <div className="mt-4">
+          <Button variant="primary" onClick={() => launchQuantize.mutate()} disabled={launchQuantize.isPending || !qSource.trim()}>
+            {launchQuantize.isPending ? <Loader className="size-4 animate-spin" /> : <Scissors className="size-4" />} Quantize now
+          </Button>
+        </div>
+        <p className="mt-3 text-[12px] leading-relaxed text-fg-3">
+          Safetensors sources are converted to GGUF first, then quantized — the output lands in this
+          session&apos;s persistent home and can be deployed immediately. Requantizing an existing GGUF
+          (e.g. Q8_0 → Q3_K_M to fit a T4) uses the same path.
+        </p>
       </section>
     </div>
   );
