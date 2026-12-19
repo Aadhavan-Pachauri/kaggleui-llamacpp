@@ -583,6 +583,9 @@ def create_app(state: AppState) -> FastAPI:
         if path and candidate.is_file() and STATIC.resolve() in candidate.parents:
             headers = {"Cache-Control": "public, max-age=31536000, immutable"} if path.startswith("assets/") else {}
             return FileResponse(candidate, headers=headers)
+        if path.startswith("assets/"):
+            # Never serve index.html for a missing asset: the browser would reject it as a module.
+            raise HTTPException(404, f"Static asset not found: {path}. Rebuild the panel or reinstall KaggleUI.")
         index = STATIC / "index.html"
         if index.exists():
             return FileResponse(index, headers={"Cache-Control": "no-cache"})
