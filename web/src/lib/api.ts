@@ -144,6 +144,10 @@ export const api = {
     "/_kui/api/suspend", { method: "POST" }),
   suspendResume: () => request<{ resumed?: boolean; deployments?: number; train_jobs?: number }>(
     "/_kui/api/suspend/resume", { method: "POST" }),
+  suspendBackup: (dataset: string) => request<{ state: string; phase: string | null; message: string | null; dataset: string | null; logs: string[] }>(
+    "/_kui/api/suspend/backup", { method: "POST", body: json({ dataset }) }),
+  suspendBackupStatus: () => request<{ state: string; phase: string | null; message: string | null; dataset: string | null; logs: string[] }>(
+    "/_kui/api/suspend/backup/status"),
 };
 
 /** Calls to the public gateway from the Studio (cookie auth + studio header). */

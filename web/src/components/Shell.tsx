@@ -8,7 +8,7 @@ import { useLive } from "../lib/live";
 import { useTheme } from "../lib/theme";
 import { CommunityLinks } from "./CommunityLinks";
 import { UpdateNotice } from "./Updates";
-import { Button } from "./ui";
+import { Button, Input } from "./ui";
 
 const NAV = [
   { to: "/", label: "Overview", icon: LayoutGrid, end: true },
@@ -158,8 +158,19 @@ export function Shell({ children }: { children: ReactNode }) {
   const [suspendBusy, setSuspendBusy] = useState(false);
   const [suspendMsg, setSuspendMsg] = useState("");
   const [suspendErr, setSuspendErr] = useState("");
+  const [backupDataset, setBackupDataset] = useState("");
+  const [backup, setBackup] = useState<Awaited<ReturnType<typeof api.suspendBackupStatus>> | null>(null);
   const { overview, refresh } = useLive();
   const location = useLocation();
+
+  useEffect(() => {
+    if (!suspendOpen) return;
+    let alive = true;
+    const poll = () => api.suspendBackupStatus().then((s) => { if (alive) setBackup(s); }).catch(() => {});
+    poll();
+    const timer = window.setInterval(poll, 3000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [suspendOpen]);
 
   async function doSuspend() {
     setSuspendBusy(true);
@@ -290,6 +301,39 @@ export function Shell({ children }: { children: ReactNode }) {
             )}
             {suspendMsg && <p className="mt-3 text-[13px] text-signal">{suspendMsg}</p>}
             {suspendErr && <p className="mt-3 text-[13px] text-worst">{suspendErr}</p>}
+            <div className="mt-4 rounded-xl border border-line bg-bg-2 p-3">
+              <div className="text-[13px] font-medium">Permanent backup — Kaggle Dataset</div>
+              <p className="mt-1 text-[12px] leading-relaxed text-fg-3">
+                Zips everything into two files — <code className="font-mono">app.zip</code> (settings, engines, venvs, state)
+                and <code className="font-mono">models.zip</code> (models + checkpoints) — and uploads them to your Kaggle
+                Dataset. Restore anywhere in a fresh session with one command; models unzip in the background while
+                KaggleUI starts. Needs a <code className="font-mono">KAGGLE_API_TOKEN</code> Kaggle Secret.
+              </p>
+              <div className="mt-2 flex gap-2">
+                <Input value={backupDataset} onChange={(e) => setBackupDataset(e.target.value)}
+                  placeholder="your-kaggle-username/kaggleui-backup" className="font-mono" />
+                <Button size="sm" variant="outline"
+                  disabled={!backupDataset.trim() || backup?.state === "running" || backup?.state === "queued"}
+                  onClick={() => api.suspendBackup(backupDataset.trim()).then(setBackup).catch((e) => setSuspendErr(e instanceof Error ? e.message : "Backup failed"))}>
+                  Zip + upload
+                </Button>
+              </div>
+              {backup && backup.state !== "idle" && (
+                <div className="mt-2">
+                  <p className="text-[12px] text-fg-2">
+                    {backup.state}{backup.phase ? ` · ${backup.phase}` : ""}{backup.dataset ? ` · ${backup.dataset}` : ""}
+                  </p>
+                  {backup.logs?.length > 0 && (
+                    <pre className="mt-1 max-h-28 overflow-auto rounded-lg bg-panel-3 p-2 font-mono text-[10.5px] leading-relaxed text-fg-2">
+                      {backup.logs.slice(-12).join("\n")}
+                    </pre>
+                  )}
+                  {backup.state === "done" && backup.dataset && (
+                    <p className="mt-1 font-mono text-[12px] text-signal">Restore with: bash restore.sh {backup.dataset}</p>
+                  )}
+                </div>
+              )}
+            </div>
             <div className="mt-4 flex flex-wrap justify-end gap-2">
               <Button size="sm" variant="ghost" onClick={() => setSuspendOpen(false)}>Close</Button>
               {overview?.suspended && (

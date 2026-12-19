@@ -9,10 +9,14 @@ saved checkpoint when one exists. The manifest is consumed (renamed) after a suc
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import sys
 import time
+import zipfile
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -251,3 +255,135 @@ async def resume_suspended(state: AppState) -> dict | None:
     print(f"[kaggleui] Suspended session restored: {resumed_deployments} deployment(s), "
           f"{resumed_jobs} training job(s) relaunched.", flush=True)
     return summary
+
+
+# -- Kaggle Dataset backup: two zips (app state / models+checkpoints) ---------------------------
+
+_backup: dict = {"state": "idle", "phase": None, "message": None, "dataset": None, "updated_at": None}
+_backup_logs: deque = deque(maxlen=200)
+
+
+def _backup_log(line: str) -> None:
+    _backup_logs.append(line)
+    _backup["message"] = line
+    _backup["updated_at"] = time.time()
+
+
+def backup_status() -> dict:
+    return {**_backup, "logs": list(_backup_logs)[-40:]}
+
+
+def _zip_kind(rel: Path) -> str | None:
+    """Which backup zip a home-relative file belongs to (None = skip)."""
+    parts = rel.parts
+    if not parts or parts[0] in ("backup-staging", "logs"):
+        return None
+    if parts[0] in ("models", "outputs"):
+        return "models"
+    if parts[0] == "train":
+        if any(p in ("checkpoints", "adapter", "merged", "hf-model") for p in parts) \
+                or rel.suffix.lower() == ".gguf":
+            return "models"
+    return "app"
+
+
+def build_backup_zips(paths, staging: Path, log=lambda _m: None) -> dict:
+    """Write app.zip (everything but models) and models.zip (models + training outputs)."""
+    staging.mkdir(parents=True, exist_ok=True)
+    targets = {"app": staging / "app.zip", "models": staging / "models.zip"}
+    handles = {
+        "app": zipfile.ZipFile(targets["app"], "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1),
+        "models": zipfile.ZipFile(targets["models"], "w", compression=zipfile.ZIP_STORED),
+    }
+    counts = {"app": 0, "models": 0}
+    sizes = {"app": 0, "models": 0}
+    try:
+        for path in sorted(paths.home.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(paths.home)
+            kind = _zip_kind(rel)
+            if kind is None:
+                continue
+            handles[kind].write(path, str(rel))
+            counts[kind] += 1
+            sizes[kind] += path.stat().st_size
+            if counts[kind] % 500 == 0:
+                log(f"Zipping {kind}: {counts[kind]} files…")
+    finally:
+        for handle in handles.values():
+            handle.close()
+    return {"app_zip": str(targets["app"]), "models_zip": str(targets["models"]),
+            "app_files": counts["app"], "models_files": counts["models"],
+            "app_bytes": targets["app"].stat().st_size, "models_bytes": targets["models"].stat().st_size}
+
+
+async def _run_backup(state: AppState, dataset: str) -> None:
+    from ..proc import run_cmd
+
+    _backup.update(state="running", dataset=dataset, updated_at=time.time())
+    try:
+        staging = state.paths.home / "backup-staging"
+        _backup["phase"] = "snapshot"
+        _backup_log("Freezing a fresh suspend snapshot…")
+        summary = write_suspend(state)
+        _backup["phase"] = "zipping"
+        _backup_log(f"Zipping home into app.zip + models.zip ({summary['deployments']} deployments, "
+                    f"{summary['train_jobs']} training jobs in snapshot)…")
+        result = await asyncio.to_thread(build_backup_zips, state.paths, staging, _backup_log)
+        (staging / "backup-manifest.json").write_text(json.dumps(
+            {"created_at": summary["created_at"], "dataset": dataset, **result}, indent=2))
+        for name in ("suspend.json", "run.sh"):
+            src = state.paths.home / name
+            if src.exists():
+                (staging / name).write_bytes(src.read_bytes())
+        _backup_log(f"app.zip {result['app_bytes'] / 1e6:.0f} MB ({result['app_files']} files); "
+                    f"models.zip {result['models_bytes'] / 1e9:.2f} GB ({result['models_files']} files)")
+        _backup["phase"] = "uploading"
+        rc = await run_cmd([sys.executable, "-c", "import kagglehub"], on_line=_backup_log)
+        if rc != 0:
+            _backup_log("Installing kagglehub…")
+            rc = await run_cmd([sys.executable, "-m", "pip", "install", "-q", "kagglehub"], on_line=_backup_log)
+            if rc != 0:
+                raise RuntimeError("Couldn't install kagglehub (needed to upload to a Kaggle Dataset)")
+        snippet = state.paths.home / "backup-upload.py"
+        snippet.write_text(
+            "import sys\nimport kagglehub\n"
+            "print(kagglehub.dataset_upload(sys.argv[1], sys.argv[2]), flush=True)\n")
+        _backup_log(f"Uploading to Kaggle Dataset {dataset} (add a KAGGLE_API_TOKEN/Kaggle secret if asked)…")
+        rc = await run_cmd([sys.executable, str(snippet), dataset, str(staging)], on_line=_backup_log)
+        if rc != 0:
+            raise RuntimeError(f"Dataset upload failed (exit {rc}); see log. "
+                               "Common fix: add KAGGLE_API_TOKEN as a Kaggle Secret (kaggle.com → Settings → API).")
+        _backup.update(state="done", phase="done")
+        _backup_log(f"Backup complete: dataset {dataset}. Restore anywhere with: bash restore.sh {dataset}")
+    except Exception as exc:  # noqa: BLE001
+        _backup.update(state="failed", phase="failed")
+        _backup_log(f"ERROR: {type(exc).__name__}: {exc}")
+        print(f"[kaggleui] backup failed: {exc}", flush=True)
+
+
+async def start_backup(state: AppState, dataset: str) -> dict:
+    if _backup["state"] == "running":
+        return backup_status()
+    _backup_logs.clear()
+    _backup.update(state="queued", phase="starting", message=None, dataset=dataset, updated_at=time.time())
+    asyncio.create_task(_run_backup(state, dataset))
+    return backup_status()
+
+
+async def wait_for_models(paths, log=lambda _m: None) -> bool:
+    """Block while a background models restore (restore.sh) is still unzipping."""
+    pending = paths.home / ".models-restoring"
+    if not pending.exists():
+        return False
+    log("Waiting for the background models restore to finish unzipping before training…")
+    announced = False
+    while pending.exists():
+        if (paths.models / ".restore-done").exists():
+            break
+        if not announced:
+            announced = True
+        await asyncio.sleep(5)
+    log("Models restore finished; continuing.")
+    return True

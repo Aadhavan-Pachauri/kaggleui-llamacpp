@@ -107,7 +107,6 @@ def test_suspend_freezes_and_resume_restores(client, state, monkeypatch):
 
 
 def test_manifest_found_in_attached_output(state, tmp_path, monkeypatch):
-    # Simulates a saved notebook version attached as input in a fresh session (home was wiped).
     attached_home = tmp_path / "input" / "mynotebook" / "kaggleui"
     attached_home.mkdir(parents=True)
     (attached_home / "suspend.json").write_text(json.dumps(
@@ -118,3 +117,56 @@ def test_manifest_found_in_attached_output(state, tmp_path, monkeypatch):
     suspend_mod.consume(state.paths)  # read-only input: consumed via marker in home
     assert suspend_mod.peek(state.paths) is None
     assert (state.paths.home / "suspend.consumed").exists()
+
+
+def test_backup_zips_split_models_from_app(state, tmp_path):
+    import zipfile
+
+    home = state.paths.home
+    (home / "models" / "hf" / "m.gguf").parent.mkdir(parents=True, exist_ok=True)
+    (home / "models" / "hf" / "m.gguf").write_bytes(b"model")
+    ckpt = home / "train" / "job1" / "checkpoints" / "checkpoint-5"
+    ckpt.mkdir(parents=True)
+    (ckpt / "model.safetensors").write_bytes(b"ckpt")
+    (home / "train" / "job1" / "spec.json").write_text("{}")
+    (home / "suspend.json").write_text("{}")
+    (home / "envs" / "v").mkdir(parents=True)
+    (home / "envs" / "v" / "py").write_text("x")
+    (home / "logs").mkdir(exist_ok=True)
+    (home / "logs" / "big.log").write_text("noise")
+
+    staging = tmp_path / "staging"
+    result = suspend_mod.build_backup_zips(state.paths, staging)
+    app_names = set(zipfile.ZipFile(result["app_zip"]).namelist())
+    model_names = set(zipfile.ZipFile(result["models_zip"]).namelist())
+    assert "suspend.json" in app_names and "envs/v/py" in app_names
+    assert "train/job1/spec.json" in app_names
+    assert not any(n.startswith("models/") for n in app_names)
+    assert not any(n.startswith("logs/") for n in app_names)
+    assert "models/hf/m.gguf" in model_names
+    assert "train/job1/checkpoints/checkpoint-5/model.safetensors" in model_names
+    assert "suspend.json" not in model_names
+
+
+async def test_wait_for_models_blocks_until_restore_done(state):
+    import asyncio
+
+    pending = state.paths.home / ".models-restoring"
+    done = state.paths.models / ".restore-done"
+    assert await suspend_mod.wait_for_models(state.paths) is False  # nothing pending: no wait
+
+    pending.touch()
+    task = asyncio.create_task(suspend_mod.wait_for_models(state.paths))
+    await asyncio.sleep(0.3)
+    assert not task.done()  # still unzipping in the background
+    done.parent.mkdir(parents=True, exist_ok=True)
+    done.touch()
+    pending.unlink()
+    assert await asyncio.wait_for(task, timeout=10) is True
+
+
+def test_backup_endpoint_validation(client, state):
+    assert client.post("/_kui/api/suspend/backup", headers=_admin(state),
+                       json={"dataset": "noslash"}).status_code == 400
+    assert client.post("/_kui/api/suspend/backup",
+                       json={"dataset": "owner/name"}).status_code == 401

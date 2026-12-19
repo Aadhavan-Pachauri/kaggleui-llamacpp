@@ -558,6 +558,20 @@ def create_app(state: AppState) -> FastAPI:
         summary = await suspend.resume_suspended(state)
         return summary or {"resumed": False}
 
+    @app.post("/_kui/api/suspend/backup")
+    async def suspend_backup(request: Request, body: dict = Body(...)):
+        """Zip the persistent home (app state + models/checkpoints) and upload to a Kaggle Dataset."""
+        require_admin(request)
+        dataset = str(body.get("dataset") or "").strip()
+        if "/" not in dataset or dataset.startswith("/") or dataset.endswith("/"):
+            raise HTTPException(400, "dataset must look like owner/name (your Kaggle Dataset handle)")
+        return await suspend.start_backup(state, dataset)
+
+    @app.get("/_kui/api/suspend/backup/status")
+    async def suspend_backup_status(request: Request):
+        require_admin(request)
+        return suspend.backup_status()
+
     @app.get("/_kui/api/preset")
     async def preset(request: Request):
         require_admin(request)

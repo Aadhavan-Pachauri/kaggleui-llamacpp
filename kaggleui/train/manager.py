@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from .. import suspend as suspend_mod
 from ..catalog import hf
 from ..engines import llamacpp
 from ..engines.context import EngineContext
@@ -54,6 +55,19 @@ def _token_score(a: str, b: str) -> float:
     if not ta or not tb:
         return 0.0
     return len(ta & tb) / len(ta | tb)
+
+
+def _prefer_gguf(groups: list[dict]) -> dict | None:
+    """Best GGUF file to dequantize from: highest fidelity first. PTQ1_0 last — the Prism
+    quantizer refuses to requantize *from* ptq1_0, so it is only usable when nothing else exists."""
+    if not groups:
+        return None
+    order = ["F16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "Q2_K", "PQ2_0", "PTQ1_0"]
+    by_quant = {g["quant"].upper(): g for g in groups}
+    for quant in order:
+        if quant in by_quant:
+            return by_quant[quant]
+    return max(groups, key=lambda g: g.get("size") or 0)
 
 
 class _NativeTooBig(RuntimeError):
@@ -260,9 +274,41 @@ class TrainManager:
         return "llama_cpp_prism" if any(
             hf.is_prism_quant(r) or "bonsai" in r.lower() or "prism" in r.lower() for r in refs) else "llama_cpp"
 
+    async def _resolve_gguf_preferred(self, ctx: EngineContext, base: str,
+                                      variant: str | None = None) -> tuple[str, str]:
+        """Local GGUF file for dequantize/native paths, preferring a dequantizable quant."""
+        path = Path(base)
+        if path.is_file() and path.suffix.lower() == ".gguf":
+            return str(path), str(path)
+        if path.is_dir():
+            ggufs = sorted(p for p in path.rglob("*.gguf") if "mmproj" not in p.name.lower())
+            if ggufs:
+                groups = hf.gguf_variants([{"rfilename": p.name, "size": p.stat().st_size} for p in ggufs])
+                chosen = _prefer_gguf(groups)
+                hit = next((p for p in ggufs if chosen and chosen["quant"].upper() in p.name.upper()), ggufs[0])
+                return str(hit), str(hit)
+            return str(path), ""
+        siblings = await repo_files(base)
+        groups = hf.gguf_variants(siblings)
+        if not groups:
+            raise RuntimeError(f"No GGUF files found in {base}; this path needs a GGUF model file.")
+        chosen = next((g for g in groups if g["quant"].upper() == (variant or "").upper()), None) \
+            or _prefer_gguf(groups)
+        assert chosen is not None
+        if chosen["quant"].upper() == "PTQ1_0":
+            others = ", ".join(sorted(g["quant"] for g in groups))
+            raise RuntimeError(
+                f"{base} only offers PTQ1_0 here ({others}), and the PrismML quantizer refuses to "
+                "dequantize/requantize FROM ptq1_0 (\"requantizing from type ptq1_0 is disabled\"), so its "
+                "weights can't be expanded for training. Pick a higher-precision file of this model "
+                "(F16/Q8_0/Q6_K…) or its safetensors repo as the base — training then requantizes back to PTQ1_0.")
+        root = Path(await hf_download(ctx, base, list(chosen["files"]), chosen["size"]))
+        first = root / chosen["files"][0]
+        return str(first), str(first)
+
     async def _dequantize_to_hf(self, job: dict, ctx: EngineContext, base: str) -> tuple[str, str]:
         """GGUF -> F16 (fork quantizer) -> HF safetensors dir: train on the GGUF's own weights."""
-        _src, gguf_file = await self._resolve_source(ctx, base, None)
+        _src, gguf_file = await self._resolve_gguf_preferred(ctx, base)
         if not gguf_file:
             raise RuntimeError(f"No GGUF file found for {base}; native/dequantize training needs a GGUF base.")
         flavor = self._prism_flavor(base, gguf_file)
@@ -272,8 +318,20 @@ class TrainManager:
         self._on_line(job["id"], f"Dequantizing {Path(gguf_file).name} to F16 with the "
                                  f"{'PrismML' if flavor.endswith('prism') else 'llama.cpp'} quantizer "
                                  "(this is the exact 1-bit/quantized weights, expanded)")
-        rc = await run_cmd([qbin, gguf_file, str(f16), "F16"], on_line=ctx.log)
+        tail: deque[str] = deque(maxlen=30)
+
+        def capture(line: str) -> None:
+            tail.append(line)
+            ctx.log(line)
+
+        rc = await run_cmd([qbin, gguf_file, str(f16), "F16"], on_line=capture)
         if rc != 0:
+            if any("requantizing from type" in line for line in tail):
+                raise RuntimeError(
+                    f"The quantizer refuses to dequantize from {Path(gguf_file).name} "
+                    "(requantizing from a 1-bit/ternary type is disabled in the PrismML fork). "
+                    "Train from a higher-precision file of this model (F16/Q8_0/Q6_K…) or its "
+                    "safetensors repo instead — the result still requantizes back to PTQ1_0/PQ2_0.")
             raise RuntimeError(f"Dequantization failed (exit {rc}); see the log above")
         py = await self._python(ctx)
         gguf_py_dir = str(Path(script).parent / "gguf-py")
@@ -316,7 +374,7 @@ class TrainManager:
 
     async def _run_native(self, job: dict, spec: dict, ctx: EngineContext, base: str) -> None:
         """llama-finetune on the GGUF itself (F16), then requantize. Raises _NativeTooBig if it cannot fit."""
-        _src, gguf_file = await self._resolve_source(ctx, base, spec.get("variant"))
+        _src, gguf_file = await self._resolve_gguf_preferred(ctx, base, spec.get("variant"))
         if not gguf_file:
             raise RuntimeError("Native llama.cpp training needs a GGUF base model "
                                "(this reference has no .gguf file).")
@@ -517,6 +575,8 @@ class TrainManager:
                 ctx0 = self._ctx(job["id"])
                 job["status"] = "running"
                 job["started_at"] = time.time()
+                # Restored sessions: resumed training waits for the background models unzip.
+                await suspend_mod.wait_for_models(self.state.paths, lambda m: self._on_line(job["id"], m))
                 is_gguf = await self._is_gguf_ref(ctx0, base, bool(spec.get("gguf_hint")))
                 job["gguf"] = is_gguf
                 effective = backend
