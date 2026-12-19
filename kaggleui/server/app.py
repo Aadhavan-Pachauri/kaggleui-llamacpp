@@ -560,12 +560,21 @@ def create_app(state: AppState) -> FastAPI:
 
     @app.post("/_kui/api/suspend/backup")
     async def suspend_backup(request: Request, body: dict = Body(...)):
-        """Zip the persistent home (app state + models/checkpoints) and upload to a Kaggle Dataset."""
+        """Zip the persistent home (app state + models/checkpoints) and upload to two Kaggle Datasets.
+
+        Expects {system_dataset, models_dataset}; legacy {dataset: "owner/kaggleui"} derives
+        owner/kaggleui-system and owner/kaggleui-models.
+        """
         require_admin(request)
-        dataset = str(body.get("dataset") or "").strip()
-        if "/" not in dataset or dataset.startswith("/") or dataset.endswith("/"):
-            raise HTTPException(400, "dataset must look like owner/name (your Kaggle Dataset handle)")
-        return await suspend.start_backup(state, dataset)
+        system_dataset = str(body.get("system_dataset") or body.get("dataset") or "").strip()
+        models_dataset = str(body.get("models_dataset") or "").strip()
+        if system_dataset and not models_dataset:
+            models_dataset = system_dataset[:-7] + "-models" if system_dataset.endswith("-system") \
+                else system_dataset + "-models"
+        for handle in (system_dataset, models_dataset):
+            if "/" not in handle or handle.startswith("/") or handle.endswith("/"):
+                raise HTTPException(400, "datasets must look like owner/name (e.g. you/kaggleui-system and you/kaggleui-models)")
+        return await suspend.start_backup(state, system_dataset, models_dataset)
 
     @app.get("/_kui/api/suspend/backup/status")
     async def suspend_backup_status(request: Request):

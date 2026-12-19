@@ -167,6 +167,35 @@ async def test_wait_for_models_blocks_until_restore_done(state):
 
 def test_backup_endpoint_validation(client, state):
     assert client.post("/_kui/api/suspend/backup", headers=_admin(state),
-                       json={"dataset": "noslash"}).status_code == 400
+                       json={"system_dataset": "noslash", "models_dataset": "owner/models"}).status_code == 400
+    assert client.post("/_kui/api/suspend/backup", headers=_admin(state),
+                       json={"system_dataset": "owner/system", "models_dataset": "noslash"}).status_code == 400
     assert client.post("/_kui/api/suspend/backup",
-                       json={"dataset": "owner/name"}).status_code == 401
+                       json={"system_dataset": "owner/system", "models_dataset": "owner/models"}).status_code == 401
+
+
+def test_fingerprints_detect_stale_binaries(state):
+    binary = state.paths.bin / "llama-server"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(b"fake-binary-v1")
+    binary.chmod(0o755)
+    recorded = suspend_mod.compute_fingerprints(state.paths)
+    assert recorded
+    assert suspend_mod.verify_fingerprints(state.paths, recorded) == []
+    binary.write_bytes(b"tampered")
+    assert suspend_mod.verify_fingerprints(state.paths, recorded) == [str(binary.relative_to(state.paths.home))]
+
+
+def test_latest_checkpoint_pointer_generation(state):
+    job = state.train._new_job("finetune", {}, {"label": "x"})
+    base = Path(job["job_dir"]) / "checkpoints"
+    (base / "checkpoint-10").mkdir(parents=True)
+    (base / "checkpoint-20").mkdir(parents=True)
+    assert suspend_mod._latest_checkpoint(Path(job["job_dir"])).endswith("checkpoint-20")
+    # A verified checkpoint is promoted to latest.json and wins over the incomplete newer one.
+    (base / "checkpoint-10" / "trainer_state.json").write_text("{}")
+    manifest = suspend_mod.build_manifest(state)
+    entry = next(e for e in manifest["train_jobs"] if e["kind"] == "finetune")
+    assert entry["checkpoint"].endswith("checkpoint-10")
+    assert (base / "latest.json").exists()
+    assert suspend_mod._latest_checkpoint(Path(job["job_dir"])).endswith("checkpoint-10")

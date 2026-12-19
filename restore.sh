@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# KaggleUI one-command restore from a Kaggle Dataset backup:
-#   bash restore.sh <owner>/<dataset>        e.g. bash restore.sh yourname/kaggleui-backup
-# Pulls app.zip + models.zip from the dataset, unzips the app state first, starts KaggleUI
-# (which restores settings/deployments/training), and unzips models.zip in the BACKGROUND.
-# Resumed training jobs wait for the models to finish unzipping before they touch weights.
+# KaggleUI one-command restore from two Kaggle Datasets (system + models):
+#   bash restore.sh <owner>/kaggleui-system <owner>/kaggleui-models
+# Order: app state first (foreground) → KaggleUI starts (restores the suspended session)
+# → models.zip unzips in the BACKGROUND; resumed training waits for the done-marker.
+# Datasets mounted at /kaggle/input are used directly (automatic auth, no download);
+# otherwise both are downloaded with kagglehub.
 set -e
-DATASET="${1:-$KAGGLEUI_BACKUP_DATASET}"
-if [ -z "$DATASET" ]; then
-  echo "usage: bash restore.sh <owner>/<dataset-name>" >&2
+SYSTEM_DS="${1:-$KAGGLEUI_SYSTEM_DATASET}"
+MODELS_DS="${2:-$KAGGLEUI_MODELS_DATASET}"
+if [ -z "$SYSTEM_DS" ]; then
+  echo "usage: bash restore.sh <owner>/kaggleui-system <owner>/kaggleui-models" >&2
   exit 1
+fi
+if [ -z "$MODELS_DS" ]; then
+  case "$SYSTEM_DS" in
+    *-system) MODELS_DS="${SYSTEM_DS%-system}-models" ;;
+    *) MODELS_DS="${SYSTEM_DS}-models" ;;
+  esac
 fi
 export KAGGLEUI_PERSIST=1
 if [ -d /kaggle/working ]; then
@@ -24,22 +32,56 @@ extract() { # extract <zip> <dest>
   if command -v unzip >/dev/null 2>&1; then unzip -o -q "$1" -d "$2";
   else python3 -m zipfile -e "$1" "$2"; fi
 }
+find_mounted_zip() { # find_mounted_zip <dataset-handle> <zip-name> -> path or empty
+  local slug="$1" name="$2" root="${KAGGLEUI_INPUT_DIR:-/kaggle/input}" base
+  base="${slug##*/}"
+  if [ -f "$root/$base/$name" ]; then echo "$root/$base/$name"; return; fi
+  local hit
+  hit=$(find "$root" -maxdepth 3 -name "$name" 2>/dev/null | head -n 1)
+  [ -n "$hit" ] && echo "$hit"
+}
+download_dataset() { # download_dataset <handle> <destdir>
+  mkdir -p "$2"
+  python3 -c "import kagglehub,sys; kagglehub.dataset_download(sys.argv[1], path=sys.argv[2])" "$1" "$2"
+}
 mkdir -p "$BACKUP_DIR" "$HOME_DIR"
-echo "[restore.sh] Downloading backup dataset $DATASET into $BACKUP_DIR"
-pip install -q kagglehub 2>/dev/null || pip install -q kagglehub
-python3 -c "import kagglehub,sys; kagglehub.dataset_download(sys.argv[1], path=sys.argv[2])" "$DATASET" "$BACKUP_DIR"
-echo "[restore.sh] Unzipping app state (fast) into $HOME_DIR"
-extract "$BACKUP_DIR/app.zip" "$HOME_DIR"
-# Models + checkpoints unzip in the background while KaggleUI starts; training waits for the done marker.
-if [ -f "$BACKUP_DIR/models.zip" ]; then
-  echo "[restore.sh] Unzipping models.zip in the background…"
+SYS_ZIP=$(find_mounted_zip "$SYSTEM_DS" app.zip)
+MOD_ZIP=$(find_mounted_zip "$MODELS_DS" models.zip)
+if [ -z "$SYS_ZIP" ] || [ -z "$MOD_ZIP" ]; then
+  echo "[restore.sh] Downloading datasets via kagglehub (not mounted)…"
+  pip install -q kagglehub 2>/dev/null || pip install -q kagglehub
+  [ -z "$SYS_ZIP" ] && download_dataset "$SYSTEM_DS" "$BACKUP_DIR/system"
+  [ -z "$MOD_ZIP" ] && download_dataset "$MODELS_DS" "$BACKUP_DIR/models"
+  [ -z "$SYS_ZIP" ] && SYS_ZIP="$BACKUP_DIR/system/app.zip"
+  [ -z "$MOD_ZIP" ] && MOD_ZIP="$BACKUP_DIR/models/models.zip"
+fi
+[ -n "$SYS_ZIP" ] && [ -f "$SYS_ZIP" ] || { echo "[restore.sh] app.zip not found for dataset $SYSTEM_DS" >&2; exit 1; }
+echo "[restore.sh] Unzipping app state first: $SYS_ZIP"
+extract "$SYS_ZIP" "$HOME_DIR"
+# Verify compiled-engine fingerprints: reuse matching builds, drop stale ones (they rebuild on demand).
+python3 - "$HOME_DIR" <<'PYEOF'
+import hashlib, json, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+fp = home / "build-fingerprints.json"
+if fp.exists():
+    for rel, digest in json.loads(fp.read_text()).items():
+        target = home / rel
+        ok = target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == digest
+        if not ok:
+            print(f"[restore.sh] fingerprint mismatch/missing: {rel} — will rebuild on demand")
+            target.unlink(missing_ok=True)
+PYEOF
+# Models + checkpoints unzip in the background; training jobs wait for .restore-done.
+if [ -n "$MOD_ZIP" ] && [ -f "$MOD_ZIP" ]; then
+  echo "[restore.sh] Unzipping models in the background: $MOD_ZIP"
   touch "$HOME_DIR/.models-restoring"
   (
-    if command -v unzip >/dev/null 2>&1; then unzip -o -q "$BACKUP_DIR/models.zip" -d "$HOME_DIR";
-    else python3 -m zipfile -e "$BACKUP_DIR/models.zip" "$HOME_DIR"; fi \
+    if command -v unzip >/dev/null 2>&1; then unzip -o -q "$MOD_ZIP" -d "$HOME_DIR";
+    else python3 -m zipfile -e "$MOD_ZIP" "$HOME_DIR"; fi \
     && touch "$HOME_DIR/models/.restore-done"
     rm -f "$HOME_DIR/.models-restoring"
-  ) >/dev/null 2>&1 &
+  ) > "$HOME_DIR/models-restore.log" 2>&1 &
 else
   mkdir -p "$HOME_DIR/models" && touch "$HOME_DIR/models/.restore-done"
 fi

@@ -144,9 +144,9 @@ export const api = {
     "/_kui/api/suspend", { method: "POST" }),
   suspendResume: () => request<{ resumed?: boolean; deployments?: number; train_jobs?: number }>(
     "/_kui/api/suspend/resume", { method: "POST" }),
-  suspendBackup: (dataset: string) => request<{ state: string; phase: string | null; message: string | null; dataset: string | null; logs: string[] }>(
-    "/_kui/api/suspend/backup", { method: "POST", body: json({ dataset }) }),
-  suspendBackupStatus: () => request<{ state: string; phase: string | null; message: string | null; dataset: string | null; logs: string[] }>(
+  suspendBackup: (systemDataset: string, modelsDataset: string) => request<{ state: string; phase: string | null; message: string | null; system_dataset: string | null; models_dataset: string | null; logs: string[] }>(
+    "/_kui/api/suspend/backup", { method: "POST", body: json({ system_dataset: systemDataset, models_dataset: modelsDataset }) }),
+  suspendBackupStatus: () => request<{ state: string; phase: string | null; message: string | null; system_dataset: string | null; models_dataset: string | null; logs: string[] }>(
     "/_kui/api/suspend/backup/status"),
 };
 

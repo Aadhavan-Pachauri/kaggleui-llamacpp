@@ -10,9 +10,11 @@ saved checkpoint when one exists. The manifest is consumed (renamed) after a suc
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import zipfile
@@ -35,6 +37,18 @@ def _latest_checkpoint(job_dir: Path) -> str | None:
     base = job_dir / "checkpoints"
     if not base.is_dir():
         return None
+    # Checkpoint generations: latest.json is written at suspend time only after verifying
+    # the checkpoint dir is complete (trainer state present), so a crash mid-save never
+    # replaces the last good checkpoint.
+    pointer = base / "latest.json"
+    if pointer.exists():
+        try:
+            data = json.loads(pointer.read_text())
+            candidate = base / str(data.get("checkpoint") or "")
+            if candidate.is_dir():
+                return str(candidate)
+        except (OSError, ValueError):
+            pass
     found = []
     for child in base.iterdir():
         m = _CHECKPOINT_RE.match(child.name)
@@ -43,6 +57,19 @@ def _latest_checkpoint(job_dir: Path) -> str | None:
     if not found:
         return None
     return str(max(found)[1])
+
+
+def _verified_checkpoint(job_dir: Path) -> Path | None:
+    """Newest checkpoint dir that is complete enough to resume from (trainer state present)."""
+    base = job_dir / "checkpoints"
+    if not base.is_dir():
+        return None
+    found = []
+    for child in base.iterdir():
+        m = _CHECKPOINT_RE.match(child.name)
+        if child.is_dir() and m and (child / "trainer_state.json").exists():
+            found.append((int(m.group(1)), child))
+    return max(found)[1] if found else None
 
 
 def build_manifest(state: AppState) -> dict:
@@ -57,7 +84,17 @@ def build_manifest(state: AppState) -> dict:
         entry: dict = {"kind": job["kind"], "label": job.get("label"),
                        "step": job.get("step"), "spec": job.get("spec") or {}}
         if job["kind"] == "finetune":
-            entry["checkpoint"] = _latest_checkpoint(Path(job["job_dir"]))
+            verified_dir = _verified_checkpoint(Path(job["job_dir"]))
+            if verified_dir:
+                # Promote the newest complete checkpoint to the generation pointer.
+                try:
+                    (verified_dir.parent / "latest.json").write_text(json.dumps(
+                        {"checkpoint": verified_dir.name, "step": job.get("step"), "verified": True}))
+                except OSError:
+                    pass
+                entry["checkpoint"] = str(verified_dir)
+            else:
+                entry["checkpoint"] = _latest_checkpoint(Path(job["job_dir"]))
             entry["job_dir"] = job["job_dir"]
         else:
             entry["source"] = job.get("source")
@@ -259,7 +296,8 @@ async def resume_suspended(state: AppState) -> dict | None:
 
 # -- Kaggle Dataset backup: two zips (app state / models+checkpoints) ---------------------------
 
-_backup: dict = {"state": "idle", "phase": None, "message": None, "dataset": None, "updated_at": None}
+_backup: dict = {"state": "idle", "phase": None, "message": None,
+                 "system_dataset": None, "models_dataset": None, "updated_at": None}
 _backup_logs: deque = deque(maxlen=200)
 
 
@@ -318,57 +356,143 @@ def build_backup_zips(paths, staging: Path, log=lambda _m: None) -> dict:
             "app_bytes": targets["app"].stat().st_size, "models_bytes": targets["models"].stat().st_size}
 
 
-async def _run_backup(state: AppState, dataset: str) -> None:
-    from ..proc import run_cmd
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    _backup.update(state="running", dataset=dataset, updated_at=time.time())
+
+def compute_fingerprints(paths) -> dict[str, str]:
+    """Content hashes of compiled engine binaries, so restore reuses only matching builds."""
+    out: dict[str, str] = {}
+    for root in (paths.bin, paths.src):
+        if not root.exists():
+            continue
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and p.name.startswith(("llama-server", "llama-quantize", "llama-finetune")) \
+                    and os.access(p, os.X_OK):
+                try:
+                    out[str(p.relative_to(paths.home))] = _sha256(p)
+                except OSError:
+                    continue
+    return out
+
+
+def verify_fingerprints(paths, recorded: dict) -> list[str]:
+    """Relative paths whose restored binary is missing or doesn't match its fingerprint."""
+    stale = []
+    for rel, digest in (recorded or {}).items():
+        target = paths.home / rel
+        try:
+            if not target.exists() or _sha256(target) != digest:
+                stale.append(rel)
+        except OSError:
+            stale.append(rel)
+    return stale
+
+
+def _assemble_backup(paths, staging_root: Path, system_dataset: str, models_dataset: str, log) -> dict:
+    """Zip the home, then lay out two upload dirs (system/models) with dataset metadata."""
+    zip_dir = staging_root / "zips"
+    result = build_backup_zips(paths, zip_dir, log)
+    system_dir = staging_root / "system"
+    models_dir = staging_root / "models"
+    for d in (system_dir, models_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(result["app_zip"], system_dir / "app.zip")
+    shutil.copy2(result["models_zip"], models_dir / "models.zip")
+    for name in ("suspend.json", "run.sh", "build-fingerprints.json"):
+        src = paths.home / name
+        if src.exists():
+            shutil.copy2(src, system_dir / name)
+    manifest = {"created_at": time.time(), "system_dataset": system_dataset,
+                "models_dataset": models_dataset, **result}
+
+    def metadata(handle: str) -> dict:
+        return {"id": handle, "title": handle.split("/")[-1],
+                "licenses": [{"name": "CC0-1.0"}], "is_private": True}
+
+    for directory, handle in ((system_dir, system_dataset), (models_dir, models_dataset)):
+        (directory / "dataset-metadata.json").write_text(json.dumps(metadata(handle), indent=2))
+        (directory / "backup-manifest.json").write_text(json.dumps(manifest, indent=2))
+    result["system_dir"] = str(system_dir)
+    result["models_dir"] = str(models_dir)
+    return result
+
+
+async def _upload_dataset(state: AppState, handle: str, upload_dir: str, message: str) -> bool:
+    """Publish a new version of a Kaggle Dataset keeping only the latest (-d). CLI first, kagglehub fallback."""
+    from .proc import run_cmd
+
+    if shutil.which("kaggle") is None:
+        _backup_log("Installing the Kaggle CLI…")
+        await run_cmd([sys.executable, "-m", "pip", "install", "-q", "kaggle"], on_line=_backup_log)
+    if shutil.which("kaggle"):
+        _backup_log(f"Publishing {handle} (latest version only)…")
+        rc = await run_cmd(["kaggle", "datasets", "version", "-p", upload_dir, "-m", message, "-d"],
+                           on_line=_backup_log)
+        if rc == 0:
+            return True
+        _backup_log("Kaggle CLI upload failed; falling back to kagglehub…")
+    rc = await run_cmd([sys.executable, "-c", "import kagglehub"], on_line=_backup_log)
+    if rc != 0:
+        _backup_log("Installing kagglehub…")
+        rc = await run_cmd([sys.executable, "-m", "pip", "install", "-q", "kagglehub"], on_line=_backup_log)
+        if rc != 0:
+            return False
+    snippet = state.paths.home / "backup-upload.py"
+    snippet.write_text(
+        "import sys\nimport kagglehub\n"
+        "print(kagglehub.dataset_upload(sys.argv[1], sys.argv[2]), flush=True)\n")
+    rc = await run_cmd([sys.executable, str(snippet), handle, upload_dir], on_line=_backup_log)
+    return rc == 0
+
+
+async def _run_backup(state: AppState, system_dataset: str, models_dataset: str) -> None:
+    _backup.update(state="running", system_dataset=system_dataset,
+                   models_dataset=models_dataset, updated_at=time.time())
     try:
-        staging = state.paths.home / "backup-staging"
+        staging_root = state.paths.home / "backup-staging"
         _backup["phase"] = "snapshot"
         _backup_log("Freezing a fresh suspend snapshot…")
         summary = write_suspend(state)
+        _backup["phase"] = "fingerprints"
+        fingerprints = await asyncio.to_thread(compute_fingerprints, state.paths)
+        (state.paths.home / "build-fingerprints.json").write_text(json.dumps(fingerprints, indent=2))
+        _backup_log(f"Fingerprinted {len(fingerprints)} compiled binaries (restore reuses only matching builds)")
         _backup["phase"] = "zipping"
         _backup_log(f"Zipping home into app.zip + models.zip ({summary['deployments']} deployments, "
                     f"{summary['train_jobs']} training jobs in snapshot)…")
-        result = await asyncio.to_thread(build_backup_zips, state.paths, staging, _backup_log)
-        (staging / "backup-manifest.json").write_text(json.dumps(
-            {"created_at": summary["created_at"], "dataset": dataset, **result}, indent=2))
-        for name in ("suspend.json", "run.sh"):
-            src = state.paths.home / name
-            if src.exists():
-                (staging / name).write_bytes(src.read_bytes())
+        result = await asyncio.to_thread(_assemble_backup, state.paths, staging_root,
+                                         system_dataset, models_dataset, _backup_log)
         _backup_log(f"app.zip {result['app_bytes'] / 1e6:.0f} MB ({result['app_files']} files); "
                     f"models.zip {result['models_bytes'] / 1e9:.2f} GB ({result['models_files']} files)")
-        _backup["phase"] = "uploading"
-        rc = await run_cmd([sys.executable, "-c", "import kagglehub"], on_line=_backup_log)
-        if rc != 0:
-            _backup_log("Installing kagglehub…")
-            rc = await run_cmd([sys.executable, "-m", "pip", "install", "-q", "kagglehub"], on_line=_backup_log)
-            if rc != 0:
-                raise RuntimeError("Couldn't install kagglehub (needed to upload to a Kaggle Dataset)")
-        snippet = state.paths.home / "backup-upload.py"
-        snippet.write_text(
-            "import sys\nimport kagglehub\n"
-            "print(kagglehub.dataset_upload(sys.argv[1], sys.argv[2]), flush=True)\n")
-        _backup_log(f"Uploading to Kaggle Dataset {dataset} (add a KAGGLE_API_TOKEN/Kaggle secret if asked)…")
-        rc = await run_cmd([sys.executable, str(snippet), dataset, str(staging)], on_line=_backup_log)
-        if rc != 0:
-            raise RuntimeError(f"Dataset upload failed (exit {rc}); see log. "
-                               "Common fix: add KAGGLE_API_TOKEN as a Kaggle Secret (kaggle.com → Settings → API).")
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(summary["created_at"]))
+        _backup["phase"] = "uploading system"
+        if not await _upload_dataset(state, system_dataset, result["system_dir"], f"KaggleUI system backup {stamp}"):
+            raise RuntimeError(f"System dataset upload failed ({system_dataset}). Common fix: add a "
+                               "KAGGLE_API_TOKEN Kaggle Secret (kaggle.com → Settings → API) and try again.")
+        _backup["phase"] = "uploading models"
+        if not await _upload_dataset(state, models_dataset, result["models_dir"], f"KaggleUI models backup {stamp}"):
+            raise RuntimeError(f"Models dataset upload failed ({models_dataset}). The system backup did upload; "
+                               "fix auth (KAGGLE_API_TOKEN secret) and re-run — zips are kept in backup-staging/.")
         _backup.update(state="done", phase="done")
-        _backup_log(f"Backup complete: dataset {dataset}. Restore anywhere with: bash restore.sh {dataset}")
+        _backup_log(f"Backup complete. Restore in a fresh session with:\n  bash restore.sh {system_dataset} {models_dataset}")
     except Exception as exc:  # noqa: BLE001
         _backup.update(state="failed", phase="failed")
         _backup_log(f"ERROR: {type(exc).__name__}: {exc}")
         print(f"[kaggleui] backup failed: {exc}", flush=True)
 
 
-async def start_backup(state: AppState, dataset: str) -> dict:
+async def start_backup(state: AppState, system_dataset: str, models_dataset: str) -> dict:
     if _backup["state"] == "running":
         return backup_status()
     _backup_logs.clear()
-    _backup.update(state="queued", phase="starting", message=None, dataset=dataset, updated_at=time.time())
-    asyncio.create_task(_run_backup(state, dataset))
+    _backup.update(state="queued", phase="starting", message=None,
+                   system_dataset=system_dataset, models_dataset=models_dataset, updated_at=time.time())
+    asyncio.create_task(_run_backup(state, system_dataset, models_dataset))
     return backup_status()
 
 
