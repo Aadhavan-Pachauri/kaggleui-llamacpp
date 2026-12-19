@@ -6,11 +6,13 @@ import asyncio
 import json
 import os
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import psutil
 from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import ValidationError
 
@@ -22,6 +24,7 @@ from ..engines.world_engine import list_recipes
 from ..gateway import anthropic as anthropic_gw
 from ..gateway import ollama_compat as ollama_gw
 from ..gateway import openai as openai_gw
+from ..gateway import ws as ws_gw
 from ..schemas import MODALITIES, DeploymentSpec, Preset, SettingsPatch
 from ..secretstore import secret_status
 from ..tunnels.manager import PROVIDER_LABELS
@@ -65,6 +68,8 @@ def create_app(state: AppState) -> FastAPI:
     app = FastAPI(title="KaggleUI", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None,
                   openapi_url=None)
     app.state.kui = state
+    # Browser-based API clients (playgrounds, Open WebUI, LM Studio) call /v1 from other origins.
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
     @app.middleware("http")
     async def headers(request: Request, call_next):
@@ -74,6 +79,7 @@ def create_app(state: AppState) -> FastAPI:
         response = await call_next(request)
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Request-Id", request.headers.get("x-request-id") or uuid.uuid4().hex)
         if request.url.path.startswith(("/_kui/api/", "/v1/")):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -81,6 +87,7 @@ def create_app(state: AppState) -> FastAPI:
     app.include_router(openai_gw.router)
     app.include_router(anthropic_gw.router)
     app.include_router(ollama_gw.router)
+    app.include_router(ws_gw.router)
 
     # =========================================================================================
     # Session / auth
@@ -431,6 +438,15 @@ def create_app(state: AppState) -> FastAPI:
             raise HTTPException(404, "No such deployment")
         return {"lines": list(dep.logs)}
 
+    @app.get("/_kui/api/deployments/{dep_id}/props")
+    async def deployment_props(request: Request, dep_id: str):
+        """Upstream server properties (llama.cpp /props: template, slots, context) for debugging."""
+        require_admin(request)
+        dep = state.manager.get(dep_id)
+        if not dep:
+            raise HTTPException(404, "No such deployment")
+        return await dep.backend.props() if dep.backend else {}
+
     @app.get("/_kui/api/tunnels")
     async def tunnels(request: Request):
         require_admin(request)
@@ -665,7 +681,7 @@ async def _startup(state: AppState) -> None:
     # a local-only tunnel is instant: publishing its URL early raced notebook clients.
     import httpx
 
-    async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=1, trust_env=False, verify=state.scheme != "https") as client:
         for _ in range(300):
             try:
                 response = await client.get(f"{state.local_url()}/_kui/api/session",

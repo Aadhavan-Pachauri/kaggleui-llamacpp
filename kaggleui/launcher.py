@@ -212,7 +212,9 @@ def restart_tunnel(home: str | None = None) -> dict:
 
 
 def launch(preset=None, *, block: bool = True, tunnel: str | None = None, port: int | None = None,
-           mock: bool = False, fake_hw: str | None = None, home: str | None = None):
+           mock: bool = False, fake_hw: str | None = None, home: str | None = None,
+           ssl_cert: str | None = None, ssl_key: str | None = None, ssl_key_password: str | None = None,
+           tls_self_signed: bool = False):
     load_kaggle_secrets()  # Kaggle secrets are readable from the kernel process; pass them down via env.
     paths = Paths(home).ensure()
     existing = _read_state(paths)
@@ -253,6 +255,14 @@ def launch(preset=None, *, block: bool = True, tunnel: str | None = None, port: 
         cmd.append("--mock-engines")
     if fake_hw:
         cmd += ["--fake-hw", fake_hw]
+    if ssl_cert:
+        cmd += ["--ssl-cert", ssl_cert]
+    if ssl_key:
+        cmd += ["--ssl-key", ssl_key]
+    if ssl_key_password:
+        cmd += ["--ssl-key-password", ssl_key_password]
+    if tls_self_signed:
+        cmd.append("--tls-self-signed")
     if home:
         cmd += ["--home", home]
     if paths.state_file.exists():

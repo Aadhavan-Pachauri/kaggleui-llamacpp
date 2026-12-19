@@ -27,6 +27,9 @@ class AppState:
     mock: bool = False
     fake_hw: str | None = None
     preset: Preset | None = None
+    ssl_certfile: str | None = None
+    ssl_keyfile: str | None = None
+    ssl_keyfile_password: str | None = None
     secrets: dict[str, bool] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
     video_jobs: dict[str, dict] = field(default_factory=dict)
@@ -53,12 +56,16 @@ class AppState:
         self.interfaces = InterfaceManager(self)
         self.updates = Updates(self)
 
+    @property
+    def scheme(self) -> str:
+        return "https" if self.ssl_certfile else "http"
+
     def main_url(self) -> str:
         t = self.tunnels.get("main")
-        return t.url.rstrip("/") if t and t.url else f"http://127.0.0.1:{self.port}"
+        return t.url.rstrip("/") if t and t.url else f"{self.scheme}://127.0.0.1:{self.port}"
 
     def local_url(self) -> str:
         host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(self.listen_host, self.listen_host)
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        return f"http://{host}:{self.port}"
+        return f"{self.scheme}://{host}:{self.port}"

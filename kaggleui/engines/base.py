@@ -65,6 +65,13 @@ class Backend:
     async def job_assets(self, job_id: str) -> list[dict]:
         raise Unsupported("world assets")
 
+    async def props(self) -> dict:
+        """Upstream server properties (llama.cpp ``/props``), or {} when it has none."""
+        return {}
+
+    async def completions_stream(self, body: dict) -> AsyncIterator[dict]:
+        raise Unsupported("completions streaming")
+
     async def close(self) -> None:
         pass
 
@@ -154,6 +161,27 @@ class OpenAIUpstream(Backend):
         r = await self.client.post(f"{self.base_url}/v1/embeddings", json=self._body(body))
         await _raise_for(r)
         return r.json()
+
+    async def completions_stream(self, body: dict) -> AsyncIterator[dict]:
+        payload = self._body({**body, "stream": True})
+        payload.setdefault("stream_options", {"include_usage": True})
+        async with self.client.stream("POST", f"{self.base_url}/v1/completions", json=payload) as r:
+            await _raise_for(r)
+            async for chunk in iter_sse(r):
+                if chunk.get("error"):
+                    error = chunk["error"]
+                    raise UpstreamError(500, error.get("message", str(error)) if isinstance(error, dict) else str(error))
+                yield chunk
+
+    async def props(self) -> dict:
+        try:
+            r = await self.client.get(f"{self.base_url}/props")
+            if r.status_code == 200:
+                data = r.json()
+                return data if isinstance(data, dict) else {}
+        except (httpx.HTTPError, ValueError):
+            pass
+        return {}
 
     async def close(self) -> None:
         await self.client.aclose()

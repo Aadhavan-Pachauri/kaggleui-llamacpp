@@ -138,6 +138,12 @@ function EngineOptions({
                     {["f16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"].map((k) => <option key={k} value={k}>{k}</option>)}
                   </Select>
                 </Field>
+                <Field label="Image min tokens" hint="Vision models only: minimum tokens per image tile. Empty = projector default.">
+                  <Input type="number" min={1} value={n(options.image_min_tokens)} placeholder="model default" onChange={(e) => set("image_min_tokens", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
+                <Field label="Image max tokens" hint="Vision models only: maximum tokens per image. Lower it to fit more images in the context.">
+                  <Input type="number" min={1} value={n(options.image_max_tokens)} placeholder="model default" onChange={(e) => set("image_max_tokens", e.target.value === "" ? "" : Number(e.target.value))} />
+                </Field>
                 <Field label="Batch size" hint="Tokens per decode batch (prompt processing). Higher uses more VRAM.">
                   <Input type="number" min={1} value={n(options.batch_size)} placeholder="2048" onChange={(e) => set("batch_size", e.target.value === "" ? "" : Number(e.target.value))} />
                 </Field>

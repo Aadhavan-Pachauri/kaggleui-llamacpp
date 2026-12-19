@@ -55,6 +55,34 @@ def check_access(request: Request, surface: str) -> None:
                            "authentication_error", "invalid_api_key")
 
 
+def check_ws_access(request, surface: str) -> None:
+    """check_access for WebSockets: same rules, plus ``?api_key=`` for header-less clients."""
+    st = state_of(request)
+    if st.updates.blocked:
+        raise GatewayError(426, st.updates.status()["message"], "upgrade_required")
+    auth = st.auth
+    if auth.is_internal(request) or auth.is_admin(request):
+        return
+    if request.headers.get("x-kui-studio") == "1" and auth.has_access(request, st.settings):
+        return
+    api = st.settings.api
+    if not api.enabled or not getattr(api, surface, False):
+        raise GatewayError(403, f"The {surface} API is turned off in KaggleUI (API settings).", "permission_error")
+    if api.require_key:
+        headers = request.headers
+        bearer = headers.get("authorization", "")
+        key = (bearer[7:].strip() if bearer.lower().startswith("bearer ") else None) \
+            or headers.get("x-api-key") or request.query_params.get("api_key") or request.query_params.get("api-key")
+        if auth.api_key_matches(key):
+            return
+        ip = auth.client_ip(request)
+        if auth.is_rate_limited(ip):
+            raise GatewayError(429, "Too many failed attempts. Try again in a few minutes.", "rate_limit_error")
+        auth.record_failure(ip)
+        raise GatewayError(401, "Invalid or missing API key. Send it as 'Authorization: Bearer <key>', "
+                                "'x-api-key', or '?api_key=<key>'.", "authentication_error", "invalid_api_key")
+
+
 def find(request: Request, model: str | None, modality: str) -> Deployment:
     st = state_of(request)
     dep = st.manager.resolve(model, modality)

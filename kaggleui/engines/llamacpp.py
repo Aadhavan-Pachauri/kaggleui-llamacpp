@@ -225,9 +225,28 @@ def _pick_gguf(root: Path) -> Path:
     return firsts[0]
 
 
-async def model_path(spec: DeploymentSpec, ctx: EngineContext) -> Path:
+def _pick_mmproj(root: Path, model: Path | None = None) -> Path | None:
+    """Vision projector (mmproj*.gguf) sitting next to the model, if the repo ships one."""
+    if model is not None and model.is_file():
+        base = model.parent
+    elif root.is_dir():
+        base = root
+    elif root.is_file():
+        base = root.parent
+    else:
+        return None
+    found = sorted(p for p in base.rglob("*.gguf") if "mmproj" in p.name.lower())
+    if not found:
+        return None
+    # Prefer the full-precision projector; that is what llama.cpp expects next to the main GGUF.
+    return next((p for p in found if "f16" in p.name.lower()), found[0])
+
+
+async def model_files(spec: DeploymentSpec, ctx: EngineContext) -> tuple[Path, Path | None]:
+    """(main GGUF, vision projector or None) for this deployment."""
     if spec.model.source == "attached":
-        return _pick_gguf(Path(spec.model.id))
+        model = _pick_gguf(Path(spec.model.id))
+        return model, _pick_mmproj(model.parent, model)
     if spec.model.source == "ollama":
         raise DeployError("llama.cpp runs GGUF files, not Ollama tags. Pick a Hugging Face GGUF repo "
                           "or an attached .gguf file, or keep the Ollama engine for this model.")
@@ -242,13 +261,23 @@ async def model_path(spec: DeploymentSpec, ctx: EngineContext) -> Path:
     patterns += [s["rfilename"] for s in siblings
                  if "mmproj" in s.get("rfilename", "").lower() and s.get("rfilename", "").lower().endswith(".gguf")]
     root = Path(await hf_download(ctx, spec.model.id, patterns, chosen["size"], revision=revision))
-    return _pick_gguf(root / chosen["files"][0] if (root / chosen["files"][0]).exists() else root)
+    model = _pick_gguf(root / chosen["files"][0] if (root / chosen["files"][0]).exists() else root)
+    return model, _pick_mmproj(root, model)
+
+
+async def model_path(spec: DeploymentSpec, ctx: EngineContext) -> Path:
+    return (await model_files(spec, ctx))[0]
 
 
 # -- launch ----------------------------------------------------------------------------------
 
-def server_args(spec: DeploymentSpec, path: Path, port: int, ctx: EngineContext) -> list[str]:
-    """llama-server flags from the deployment options (LM Studio-style knobs)."""
+def server_args(spec: DeploymentSpec, path: Path, port: int, ctx: EngineContext,
+                mmproj: Path | None = None) -> list[str]:
+    """llama-server flags from the deployment options (LM Studio-style knobs).
+
+    ``--jinja`` is always on: tool calling and template kwargs need it. When the repo ships a
+    vision projector it is passed with ``--mmproj`` so image inputs actually reach the model.
+    """
     o = spec.options
     ctx_len = int(o.get("ctx") or 8192)
     parallel = max(1, int(o.get("parallel") or 1))
@@ -264,10 +293,24 @@ def server_args(spec: DeploymentSpec, path: Path, port: int, ctx: EngineContext)
     flash = str(o.get("flash_attn") or ("on" if kv_k != "f16" or kv_v != "f16" else "auto"))
     args = [
         "--model", str(path), "--host", "127.0.0.1", "--port", str(port),
+        "--alias", ctx.served_name,
         "--ctx-size", str(ctx_len), "--parallel", str(parallel),
         "--n-gpu-layers", str(int(gpu_layers)),
         "--jinja",
     ]
+    projector = mmproj
+    if o.get("mmproj"):
+        projector = Path(str(o["mmproj"]))
+    if projector is not None and not o.get("disable_mmproj"):
+        args += ["--mmproj", str(projector)]
+    if o.get("image_min_tokens"):
+        args += ["--image-min-tokens", str(int(o["image_min_tokens"]))]
+    if o.get("image_max_tokens"):
+        args += ["--image-max-tokens", str(int(o["image_max_tokens"]))]
+    if o.get("media_path"):
+        args += ["--media-path", str(o["media_path"])]
+    if o.get("chat_template"):
+        args += ["--chat-template", str(o["chat_template"])]
     if o.get("seed") is not None:
         args += ["--seed", str(int(o["seed"]))]
     if kv_k != "f16":
@@ -338,10 +381,10 @@ def server_args(spec: DeploymentSpec, path: Path, port: int, ctx: EngineContext)
 async def deploy(spec: DeploymentSpec, ctx: EngineContext) -> tuple[OpenAIUpstream, dict]:
     if spec.modality != "text":
         raise DeployError("llama.cpp serves text and embedding models. Pick another engine for this modality.")
-    path = await model_path(spec, ctx)
+    path, mmproj = await model_files(spec, ctx)
     exe = await server_binary(ctx, spec.model.engine)
     port = free_port()
-    cmd = [exe, *server_args(spec, path, port, ctx)]
+    cmd = [exe, *server_args(spec, path, port, ctx, mmproj=mmproj)]
     env = ctx.env()
     # Release archives ship shared libraries next to the binary.
     libdir = str(Path(exe).parent)
@@ -367,8 +410,33 @@ async def deploy(spec: DeploymentSpec, ctx: EngineContext) -> tuple[OpenAIUpstre
         else:
             raise DeployError(f"{flavor} didn't become ready within 15 minutes")
     detected = profile(spec.model.id)
+    caps = set(detected["capabilities"])
+    if mmproj is not None:
+        caps.add("vision")
+    props: dict = {}
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.get(f"{base}/props")
+            if r.status_code == 200:
+                props = r.json()
+    except httpx.HTTPError:
+        props = {}
+    template = str(props.get("chat_template") or "")
+    if template:
+        # The loaded GGUF's own template decides whether tools/reasoning controls really exist.
+        from_template = profile(spec.model.id, template=template)
+        caps |= set(from_template["capabilities"])
+        if from_template["reasoning"].get("supported") is not None:
+            detected["reasoning"] = from_template["reasoning"]
+    modalities = props.get("modalities") or props.get("capabilities") or []
+    if isinstance(modalities, list) and any(str(m).lower() in ("vision", "image") for m in modalities):
+        caps.add("vision")
+    detected["capabilities"] = sorted(caps)
+    n_ctx = int(props.get("n_ctx") or spec.options.get("ctx") or 8192)
     info = {"port": port, "path": str(path), "backend": spec.model.engine,
-            "n_ctx": int(spec.options.get("ctx") or 8192),
+            "mmproj": str(mmproj) if mmproj else None,
+            "vision": "vision" in caps, "tools": "tools" in caps,
+            "n_ctx": n_ctx,
             "kv_cache_type": spec.options.get("kv_cache_type") or "f16", **detected}
     return OpenAIUpstream(base, ctx.served_name, template_thinking=True, profile=detected), info
 

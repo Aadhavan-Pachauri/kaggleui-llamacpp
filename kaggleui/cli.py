@@ -18,6 +18,11 @@ def _common(p: argparse.ArgumentParser) -> None:
                    help="Pretend to run on this Kaggle hardware")
     p.add_argument("--home", default=None, help="Working directory for models, envs and logs (default /tmp/kaggleui)")
     p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--ssl-cert", default=None, help="TLS certificate file: serve HTTPS/WSS directly")
+    p.add_argument("--ssl-key", default=None, help="TLS private key file")
+    p.add_argument("--ssl-key-password", default=None, help="Password for an encrypted TLS key")
+    p.add_argument("--tls-self-signed", action="store_true",
+                   help="Generate/reuse a self-signed localhost certificate (stored under the KaggleUI home)")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -48,7 +53,8 @@ def main(argv: list[str] | None = None) -> None:
         from .launcher import launch
 
         launch(args.preset, block=not args.no_block, tunnel=args.tunnel, port=args.port, mock=args.mock_engines,
-               fake_hw=args.fake_hw, home=args.home)
+               fake_hw=args.fake_hw, home=args.home, ssl_cert=args.ssl_cert, ssl_key=args.ssl_key,
+               ssl_key_password=args.ssl_key_password, tls_self_signed=args.tls_self_signed)
         return
     if args.cmd == "selftest":
         from .selftest import run
@@ -58,7 +64,8 @@ def main(argv: list[str] | None = None) -> None:
     from .server.run import build_state, serve
 
     state = build_state(port=args.port, tunnel=args.tunnel, preset=load_preset(args.preset), mock=args.mock_engines,
-                        fake_hw=args.fake_hw, home=args.home)
+                        fake_hw=args.fake_hw, home=args.home, ssl_cert=args.ssl_cert, ssl_key=args.ssl_key,
+                        ssl_key_password=args.ssl_key_password, tls_self_signed=args.tls_self_signed)
     serve(state, host=args.host)
 
 

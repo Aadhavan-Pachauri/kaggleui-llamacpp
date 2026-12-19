@@ -1,4 +1,4 @@
-import { Brain, ChevronDown, ImagePlus, Send, SlidersHorizontal, Square, Trash2, X } from "lucide-react";
+import { Brain, ChevronDown, ImagePlus, Send, SlidersHorizontal, Square, Trash2, Wrench, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button, Field, Select, Slider, Textarea } from "../../components/ui";
@@ -12,6 +12,7 @@ interface Msg {
   content: string;
   images?: string[];
   reasoning?: string;
+  toolCalls?: { id?: string; name?: string; arguments?: string }[];
   stats?: { tps: number | null; ttft: number; tokens?: number };
   error?: string;
   pending?: boolean;
@@ -138,12 +139,15 @@ export default function ChatStudio({ model }: { model: StudioModel }) {
   const [temperature, setTemperature] = useState(0.7);
   const [maxTokens, setMaxTokens] = useState(2048);
   const [effort, setEffort] = useState<Effort>("default");
+  const [toolsJson, setToolsJson] = useState("");
+  const [toolsError, setToolsError] = useState("");
   // The reply cap can go all the way to the context the model was launched with; prompt and
   // history live in that same window, so the engines reject requests where both don't fit.
   const ctxCap = Math.max(256, Math.round(Number(model.options?.ctx) || 8192));
   const tokenStep = ctxCap <= 32768 ? 64 : ctxCap <= 131072 ? 256 : 1024;
   const scroller = useRef<HTMLDivElement>(null);
   const vision = model.capabilities.includes("vision");
+  const toolsCapable = model.capabilities.includes("tools");
   const thinking = model.reasoning?.supported || model.capabilities.some(cap => ["reasoning", "thinking"].includes(cap));
   const effortOptions = [{ value: "default", label: "Auto" }, ...(model.reasoning?.supported === false ? [] : model.reasoning?.efforts ?? []).map(value => ({ value, label: effortLabel(value) }))];
   const activeEffort = effortOptions.some(option => option.value === effort) ? effort : "default";
@@ -160,6 +164,18 @@ export default function ChatStudio({ model }: { model: StudioModel }) {
   function submit() {
     const text = input.trim();
     if ((!text && !images.length) || current) return;
+    let tools: unknown[] | undefined;
+    if (toolsCapable && toolsJson.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(toolsJson);
+        if (!Array.isArray(parsed)) throw new Error("not an array");
+        tools = parsed;
+        setToolsError("");
+      } catch {
+        setToolsError("Tools must be a JSON array of OpenAI tool definitions.");
+        return;
+      }
+    }
     const user: Msg = { role: "user", content: text, images };
     const history = [...messages.filter((m) => !m.error), user];
     setMessages([...history, { role: "assistant", content: "", pending: true }]);
@@ -167,18 +183,25 @@ export default function ChatStudio({ model }: { model: StudioModel }) {
     setImages([]);
     const apiMessages = [
       ...(system.trim() ? [{ role: "system", content: system.trim() }] : []),
-      ...history.map((m) =>
-        m.images?.length
-          ? { role: m.role, content: [{ type: "text", text: m.content }, ...m.images.map((url) => ({ type: "image_url", image_url: { url } }))] }
-          : { role: m.role, content: m.content },
-      ),
+      ...history.map((m) => {
+        if (m.images?.length)
+          return { role: m.role, content: [{ type: "text", text: m.content }, ...m.images.map((url) => ({ type: "image_url", image_url: { url } }))] };
+        if (m.role === "assistant" && m.toolCalls?.length)
+          return {
+            role: "assistant", content: m.content || null,
+            tool_calls: m.toolCalls.map((tc, i) => ({ id: tc.id ?? `call_${i}`, type: "function",
+              function: { name: tc.name ?? "", arguments: tc.arguments ?? "{}" } })),
+          };
+        return { role: m.role, content: m.content };
+      }),
     ];
     const id = send(
       {
         op: "chat",
         model: model.name,
         messages: apiMessages,
-        params: { temperature, max_tokens: maxTokens, ...(activeEffort !== "default" ? { reasoning_effort: activeEffort } : {}) },
+        params: { temperature, max_tokens: maxTokens, ...(activeEffort !== "default" ? { reasoning_effort: activeEffort } : {}),
+          ...(tools ? { tools, tool_choice: "auto" } : {}) },
       },
       (ev) => {
         setMessages((prev) => {
@@ -187,6 +210,17 @@ export default function ChatStudio({ model }: { model: StudioModel }) {
           if (ev.op === "delta") {
             if (ev.content) last.content += ev.content;
             if (ev.reasoning) last.reasoning = (last.reasoning ?? "") + ev.reasoning;
+            if (ev.tool_calls) {
+              last.toolCalls = (last.toolCalls ?? []).map((t) => ({ ...t }));
+              for (const tc of ev.tool_calls) {
+                const idx = tc.index ?? 0;
+                const entry = last.toolCalls[idx] ?? { arguments: "" };
+                if (tc.id) entry.id = tc.id;
+                if (tc.function?.name) entry.name = tc.function.name;
+                if (tc.function?.arguments) entry.arguments = (entry.arguments ?? "") + tc.function.arguments;
+                last.toolCalls[idx] = entry;
+              }
+            }
           } else if (ev.op === "done") {
             last.pending = false;
             last.stats = { tps: ev.tps, ttft: ev.ttft, tokens: ev.usage?.completion_tokens };
@@ -246,6 +280,12 @@ export default function ChatStudio({ model }: { model: StudioModel }) {
               {effortOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
             </Select>
           </Field>
+          {toolsCapable && (
+            <Field label="Tools (JSON)" hint={toolsError || "OpenAI tool definitions as a JSON array. Tool calls are shown in the reply; executing them is your client's job."}>
+              <Textarea rows={3} value={toolsJson} onChange={(e) => setToolsJson(e.target.value)}
+                placeholder='[{"type":"function","function":{"name":"get_weather","description":"Weather by city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]' />
+            </Field>
+          )}
         </div>
       )}
 
@@ -270,8 +310,21 @@ export default function ChatStudio({ model }: { model: StudioModel }) {
               {m.reasoning && <Reasoning text={m.reasoning} live={!!m.pending && !m.content} />}
               {m.content ? (
                 <div className="prose-chat text-[14.5px] leading-relaxed" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }} />
-              ) : m.pending && !m.reasoning ? (
+              ) : m.pending && !m.reasoning && !m.toolCalls?.length ? (
                 <span className="inline-block h-4 w-1.5 rounded-sm bg-fg animate-blink" />
+              ) : null}
+              {m.toolCalls?.length ? (
+                <div className="mt-2 space-y-1.5">
+                  {m.toolCalls.map((tc, i) => (
+                    <div key={i} className="flex items-start gap-2 rounded-lg border border-line bg-bg-2 px-3 py-2 font-mono text-[11.5px] text-fg-2">
+                      <Wrench className="mt-0.5 size-3.5 shrink-0 text-signal" />
+                      <div className="min-w-0">
+                        <span className="font-semibold text-fg">{tc.name ?? "tool"}</span>
+                        {tc.arguments ? <span className="ml-2 break-all">{tc.arguments}</span> : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               ) : null}
               {m.error && <div className="mt-2 rounded-lg border border-worst/40 bg-worst-soft px-3 py-2 text-[13px] text-worst">{m.error}</div>}
               {m.stats && (

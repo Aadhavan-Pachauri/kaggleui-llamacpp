@@ -146,9 +146,15 @@ async def _json(request: Request) -> dict:
 
 
 def _model_entry(d) -> dict:
+    caps = d.info.get("capabilities", []) or []
+    n_ctx = d.info.get("n_ctx") or d.info.get("context_length")
     return {"id": d.served_name, "object": "model", "created": int(d.ready_at or d.created_at),
             "owned_by": "kaggleui", "modality": d.spec.modality,
-            "capabilities": d.info.get("capabilities", []), "reasoning": d.info.get("reasoning")}
+            "capabilities": caps,
+            "vision": "vision" in caps, "tools": "tools" in caps,
+            "supports_vision": "vision" in caps, "supports_tools": "tools" in caps,
+            "n_ctx": n_ctx, "context_length": n_ctx,
+            "reasoning": d.info.get("reasoning")}
 
 
 @router.get("/v1/models")

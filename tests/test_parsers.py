@@ -83,7 +83,9 @@ def test_sglang_is_a_selectable_text_engine():
     from kaggleui.catalog.resolve import ENGINE_LABELS, MODALITY_ENGINES
 
     assert ENGINE_LABELS["sglang"] == "SGLang"
-    assert MODALITY_ENGINES["text"] == ["ollama", "vllm", "sglang", "transformers"]
+    assert ENGINE_LABELS["llama_cpp"] == "llama.cpp"
+    assert ENGINE_LABELS["llama_cpp_prism"] == "llama.cpp · PrismML fork"
+    assert MODALITY_ENGINES["text"] == ["ollama", "llama_cpp", "llama_cpp_prism", "vllm", "sglang", "transformers"]
 
 
 def test_context_length_reads_real_configs():

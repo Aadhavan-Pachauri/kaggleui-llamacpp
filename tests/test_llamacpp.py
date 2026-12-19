@@ -95,3 +95,31 @@ def test_pick_gguf_skips_projector_and_later_shards(tmp_path):
 def test_pick_gguf_empty_dir(tmp_path):
     with pytest.raises(DeployError, match="gguf"):
         _pick_gguf(tmp_path)
+
+
+def test_pick_mmproj_prefers_f16_projector(tmp_path):
+    from kaggleui.engines.llamacpp import _pick_mmproj
+
+    (tmp_path / "mmproj-model-Q8_0.gguf").write_bytes(b"")
+    f16 = tmp_path / "mmproj-model-f16.gguf"
+    f16.write_bytes(b"")
+    model = tmp_path / "model-Q4_K_M.gguf"
+    model.write_bytes(b"")
+    assert _pick_mmproj(tmp_path) == f16
+    assert _pick_mmproj(model) == f16
+    assert _pick_mmproj(tmp_path / "nope") is None
+
+
+def test_mmproj_and_vision_token_flags(paths, hw, tmp_path):
+    args = server_args(_spec({"image_min_tokens": 128, "image_max_tokens": 1024}),
+                       tmp_path / "m.gguf", 9000, _ctx(paths, hw), mmproj=tmp_path / "mmproj-f16.gguf")
+    assert args[args.index("--mmproj") + 1].endswith("mmproj-f16.gguf")
+    assert args[args.index("--image-min-tokens") + 1] == "128"
+    assert args[args.index("--image-max-tokens") + 1] == "1024"
+    assert args[args.index("--alias") + 1] == "m"
+
+
+def test_disable_mmproj_skips_vision_projector(paths, hw, tmp_path):
+    args = server_args(_spec({"disable_mmproj": True}), tmp_path / "m.gguf", 9000, _ctx(paths, hw),
+                       mmproj=tmp_path / "mmproj-f16.gguf")
+    assert "--mmproj" not in args

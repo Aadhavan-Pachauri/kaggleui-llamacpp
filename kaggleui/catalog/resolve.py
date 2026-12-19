@@ -22,6 +22,8 @@ PIPELINE_TO_MODALITY.update({"image-to-image": "image", "text2text-generation": 
 
 ENGINE_LABELS = {
     "ollama": "Ollama (llama.cpp)",
+    "llama_cpp": "llama.cpp",
+    "llama_cpp_prism": "llama.cpp · PrismML fork",
     "vllm": "vLLM",
     "sglang": "SGLang",
     "transformers": "Transformers",
@@ -40,7 +42,7 @@ ENGINE_LABELS = {
 
 # Engines each modality can use, in order of preference (used for the engine picker in the UI).
 MODALITY_ENGINES = {
-    "text": ["ollama", "vllm", "sglang", "transformers"],
+    "text": ["ollama", "llama_cpp", "llama_cpp_prism", "vllm", "sglang", "transformers"],
     "image": ["diffusers"],
     "video": ["diffusers_video"],
     "tts": ["kokoro", "chatterbox", "transformers_tts"],

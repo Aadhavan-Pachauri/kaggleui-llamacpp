@@ -110,6 +110,10 @@ class Auth:
         key = self._bearer(request) or request.headers.get("x-api-key")
         return self._eq(key, self.api_key)
 
+    def api_key_matches(self, key: str | None) -> bool:
+        """API-key check for transports without headers (WebSocket query params)."""
+        return self._eq(key, self.api_key) or self._eq(key, self.internal_key)
+
     # -- cookies ------------------------------------------------------------------------------
     @staticmethod
     def _secure(request: Request) -> bool:

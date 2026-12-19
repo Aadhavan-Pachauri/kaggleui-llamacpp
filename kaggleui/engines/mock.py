@@ -96,6 +96,19 @@ class MockBackend(Backend):
         return {"id": "cmpl-mock", "object": "text_completion", "created": int(time.time()), "model": self.name,
                 "choices": [{"index": 0, "text": " (mock completion)", "finish_reason": "stop"}]}
 
+    async def completions_stream(self, body: dict) -> AsyncIterator[dict]:
+        cid = "cmpl-mock-" + uuid.uuid4().hex[:12]
+        base = {"id": cid, "object": "text_completion", "created": int(time.time()), "model": self.name}
+        for i, w in enumerate(str(body.get("prompt") or "mock completion").split(" ")):
+            await asyncio.sleep(0.02)
+            yield {**base, "choices": [{"index": 0, "text": (" " if i else "") + w, "finish_reason": None}]}
+        yield {**base, "choices": [{"index": 0, "text": "", "finish_reason": "stop"}],
+               "usage": {"prompt_tokens": 4, "completion_tokens": 4, "total_tokens": 8}}
+
+    async def props(self) -> dict:
+        return {"model_alias": self.name, "n_ctx": 8192, "total_slots": 4,
+                "chat_template": "{% for message in messages %}{{ message.content }}{% endfor %} {# tools #}"}
+
     async def embeddings(self, body: dict) -> dict:
         inputs = body.get("input")
         inputs = [inputs] if isinstance(inputs, str) else list(inputs or [])

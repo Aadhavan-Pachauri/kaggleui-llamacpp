@@ -43,7 +43,8 @@ async def studio_ws(ws: WebSocket, state: AppState) -> None:
                     delta = choice.get("delta") or {}
                     content = delta.get("content")
                     reasoning = delta.get("reasoning") or delta.get("reasoning_content") or delta.get("thinking")
-                    if content or reasoning:
+                    tool_calls = delta.get("tool_calls")
+                    if content or reasoning or tool_calls:
                         if first is None:
                             first = time.time()
                         tokens += 1
@@ -52,6 +53,8 @@ async def studio_ws(ws: WebSocket, state: AppState) -> None:
                             out["content"] = content
                         if reasoning:
                             out["reasoning"] = reasoning
+                        if tool_calls:
+                            out["tool_calls"] = tool_calls
                         await send(out)
                     if choice.get("finish_reason"):
                         finish = choice["finish_reason"]

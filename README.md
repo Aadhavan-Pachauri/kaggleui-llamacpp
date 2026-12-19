@@ -70,6 +70,13 @@ These new audio adapters are **experimental and have not been verified with real
 
 > Unofficial project, not affiliated with Kaggle or Google. Follow Kaggle's terms of use.
 
+### WebSocket, HTTPS, vision and tools
+
+- **WebSocket APIs** (also the reliable streaming path through Cloudflare tunnels, which buffer SSE): connect to `/v1/chat/completions` or `/v1/completions` over `ws://`/`wss://`, send one JSON request body per message (the same body as the HTTP endpoint; streaming is implied), and read `{"type": "chunk", "chunk": {...}}` frames until `{"type": "done", ...}`. `{"op": "cancel", "id": ...}` aborts a request. `/v1/realtime` accepts a minimal OpenAI Realtime flow (`session.created`, `response.create`, text/function-call deltas, `response.completed`). Auth mirrors HTTP: Bearer API key, `x-api-key`, or `?api_key=` for header-less clients.
+- **HTTPS/WSS directly**: pass `--ssl-cert`/`--ssl-key` (or set `KAGGLEUI_SSL_CERT`/`KAGGLEUI_SSL_KEY`), or `--tls-self-signed` to generate a localhost certificate once (also `kaggleui.launch(tls_self_signed=True)` in a notebook). Behind a Cloudflare named tunnel the public URL is already HTTPS/WSS.
+- **Vision**: llama.cpp and PrismML-fork GGUF deployments automatically pick up the repo's `mmproj*.gguf` projector (`--mmproj`) when one ships, enable image inputs end-to-end (Studio attach button, OpenAI `image_url` parts, Anthropic image blocks, Ollama `images`), and advertise the `vision` capability. Advanced options: `image_min_tokens`, `image_max_tokens`, `disable_mmproj`, `media_path`.
+- **Tools**: llama.cpp deployments always run with `--jinja`, and capabilities (`tools`, reasoning controls) are read from the loaded model's real chat template via `/props`, not guessed. `/v1/models` reports `vision`/`tools` booleans alongside the capability list. Studio renders streamed `tool_calls` and can send tool definitions pasted as JSON in Settings.
+
 ## Run it on Kaggle
 
 1. Create a notebook on [kaggle.com](https://www.kaggle.com/code) (**+ Create → New Notebook**).
