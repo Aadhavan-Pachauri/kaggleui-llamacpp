@@ -40,6 +40,7 @@ KV_CACHE_TYPES = ("f16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1")
 
 _binaries: dict[str, str] = {}
 _quantize_binaries: dict[str, str] = {}
+_training_binaries: dict[str, str] = {}
 
 
 def flavor_of(engine: str) -> str:
@@ -257,6 +258,31 @@ def convert_script(ctx: EngineContext) -> str | None:
     return None
 
 
+async def training_binary(ctx: EngineContext, engine: str) -> str:
+    """The ``llama-finetune`` binary for a flavour (upstream download or PrismML build)."""
+    flavor = flavor_of(engine)
+    if exe := _training_binaries.get(flavor):
+        return exe
+    env = "KAGGLEUI_PRISM_LLAMACPP_FINETUNE" if flavor == "prism" else "KAGGLEUI_LLAMACPP_FINETUNE"
+    override = os.environ.get(env)
+    exe = override if override and Path(override).exists() else which("llama-finetune", [ctx.paths.bin])
+    if not exe and flavor == "upstream":
+        server = await server_binary(ctx, engine)
+        sibling = Path(server).parent / "llama-finetune"
+        exe = str(sibling) if sibling.exists() else None
+    if not exe:
+        if flavor == "prism":
+            exe = await _build_from_source(ctx, PRISM_REPO, "PrismML llama.cpp", targets=("llama-finetune",))
+        else:
+            server = await server_binary(ctx, engine)
+            exe = _find_in(Path(server).parent, ("llama-finetune",))
+            if not exe:
+                raise DeployError("llama-finetune wasn't found next to llama-server. "
+                                  "Build llama.cpp from source, or set KAGGLEUI_LLAMACPP_FINETUNE.")
+    _training_binaries[flavor] = exe
+    return exe
+
+
 # -- model files -----------------------------------------------------------------------------
 
 def _pick_gguf(root: Path) -> Path:
@@ -418,6 +444,13 @@ def server_args(spec: DeploymentSpec, path: Path, port: int, ctx: EngineContext,
         args.append("--metrics")
     if o.get("embeddings"):
         args.append("--embeddings")
+    adapters = o.get("lora_adapters") or o.get("lora") or []
+    if isinstance(adapters, str):
+        adapters = [adapters]
+    for adapter in adapters:
+        args += ["--lora", str(adapter)]
+        if o.get("lora_scale"):
+            args += ["--lora-scale", str(float(o["lora_scale"]))]
     return args
 
 

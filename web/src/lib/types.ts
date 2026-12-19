@@ -115,6 +115,9 @@ export interface TrainJob {
   engine?: string;
   output_format?: string;
   quant?: string | null;
+  gguf?: boolean;
+  adapter_base?: string | null;
+  resolved_base?: string | null;
   step: number | null;
   total_steps: number | null;
   loss: number | null;
@@ -142,11 +145,14 @@ export interface TrainEstimate {
   est_minutes: number;
   est_hours: number;
   est_vram_gb: number;
+  est_ram_gb: number;
   gpu_tflops: number;
   gpus: number;
   rows_source: string;
   free_vram_gb: number;
+  free_ram_gb: number;
   fits: boolean;
+  ram_fits: boolean;
   assumptions: string;
 }
 

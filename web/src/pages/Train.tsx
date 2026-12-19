@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ArrowRight, Calculator, Check, Database, GraduationCap, Loader, Play, Rocket, Scissors, Square } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Database, GraduationCap, Loader, Play, RefreshCw, Rocket, Scissors, Square } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { Button, Field, Input, Select, Toggle } from "../components/ui";
@@ -11,7 +11,6 @@ import type { CatalogItem, TrainJob } from "../lib/types";
 
 const QUANT_TARGETS = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "Q2_K", "F16"];
 const PRISM_QUANT_TARGETS = ["PQ2_0", "PTQ1_0"];
-const TRAINABLE_ENGINES = new Set(["vllm", "sglang", "transformers"]);
 const GGUF_ENGINES = new Set(["ollama", "llama_cpp", "llama_cpp_prism"]);
 
 const num = (v: string) => (v === "" ? undefined : Number(v));
@@ -21,6 +20,8 @@ interface PickedModel {
   base: string;
   label: string;
   detail: string;
+  /** GGUF picks train their full-precision safetensors twin and requantize the result. */
+  gguf: boolean;
 }
 
 function JobCard({ job }: { job: TrainJob }) {
@@ -38,7 +39,11 @@ function JobCard({ job }: { job: TrainJob }) {
     onSettled: () => qc.invalidateQueries({ queryKey: ["train"] }),
   });
   const deploy = useMutation({
-    mutationFn: () => api.deploy({
+    mutationFn: () => api.deploy(job.adapter_base && job.output_gguf ? {
+      modality: "text",
+      model: { source: "attached", id: job.adapter_base, variant: null, engine: job.engine ?? "llama_cpp" },
+      options: { lora_adapters: [job.output_gguf] },
+    } : {
       modality: "text",
       model: { source: "attached", id: job.output_gguf ?? job.output ?? "", variant: null, engine: job.engine ?? "llama_cpp" },
       options: {},
@@ -92,14 +97,14 @@ function JobCard({ job }: { job: TrainJob }) {
   );
 }
 
-function trainableVerdict(engine: string | null, base: string): { ok: boolean; reason: string } {
-  if (base.toLowerCase().endsWith(".gguf"))
-    return { ok: false, reason: "GGUF files can't be trained. Pick the safetensors repo of this model instead." };
-  if (engine && GGUF_ENGINES.has(engine))
-    return { ok: false, reason: "This is a GGUF/Ollama artifact. Training needs the full-precision safetensors repo." };
-  if (engine && !TRAINABLE_ENGINES.has(engine))
-    return { ok: false, reason: `The ${engine} runner can't train this format.` };
-  return { ok: true, reason: "" };
+function isGgufRef(engine: string | null, base: string): boolean {
+  return base.toLowerCase().endsWith(".gguf") || (!!engine && GGUF_ENGINES.has(engine));
+}
+
+function guessQuant(text: string): string {
+  const upper = text.toUpperCase();
+  const all = [...PRISM_QUANT_TARGETS, ...QUANT_TARGETS];
+  return all.find((q) => upper.includes(q)) ?? "Q4_K_M";
 }
 
 export default function Train() {
@@ -132,33 +137,31 @@ export default function Train() {
   const deployments = (overview?.deployments ?? []).filter((d) => d.spec.modality === "text");
 
   const pickCatalog = (item: CatalogItem) => {
-    const verdict = trainableVerdict(item.engine, item.id);
-    if (!verdict.ok) {
-      setModelHint(verdict.reason);
-      if (item.abliterate_source)
-        setModelHint(`${verdict.reason} The full-precision repo is ${item.abliterate_source} — search for it above.`);
+    if (!item.engine) {
+      setModelHint("This architecture has no KaggleUI runner yet, so it can't be fine-tuned from here either. Pick a text model with a runner.");
       return;
     }
     setModelHint("");
+    const gguf = isGgufRef(item.engine, item.id);
     setPicked({
-      base: item.id, label: item.name,
+      base: item.id, label: item.name, gguf,
       detail: [item.id, item.params ? paramsLabel(item.params) : null, item.size ? bytes(item.size) : null, item.engine_label ?? item.engine]
         .filter(Boolean).join(" · "),
     });
+    if (gguf) {
+      setOutputFormat("adapter");
+      setQuant(guessQuant(`${item.id} ${item.variant ?? ""}`));
+    }
   };
 
   const pickPath = (path: string, label: string, engine: string | null) => {
-    const verdict = trainableVerdict(engine, path);
-    if (!verdict.ok) { setModelHint(verdict.reason); return; }
     setModelHint("");
-    setPicked({ base: path, label, detail: path });
-  };
-
-  const findSafetensors = (item: CatalogItem) => {
-    const stem = item.id.replace(/[-_ ]*gguf$/i, "").replace(/[-_ ]*GGUF$/i, "");
-    setModelTab("hf");
-    setHfQuery(stem.split("/").pop() ?? stem);
-    setModelHint(`Showing safetensors matches for “${stem}”. Pick the non-GGUF repo to train.`);
+    const gguf = isGgufRef(engine, path);
+    setPicked({ base: path, label, gguf, detail: path });
+    if (gguf) {
+      setOutputFormat("adapter");
+      setQuant(guessQuant(path));
+    }
   };
 
   // Step 2: dataset
@@ -192,7 +195,6 @@ export default function Train() {
   const [outputFormat, setOutputFormat] = useState<"adapter" | "merged" | "gguf">("gguf");
   const [quant, setQuant] = useState("Q4_K_M");
   const [packing, setPacking] = useState(true);
-  const [estimate, setEstimate] = useState<Awaited<ReturnType<typeof api.trainEstimate>> | null>(null);
   const [ftError, setFtError] = useState("");
 
   const datasetBody = () => manualPath.trim() && !manualId.trim()
@@ -200,19 +202,25 @@ export default function Train() {
     : { id: (manual ? manualId.trim() : pickedDs?.id ?? ""), split };
   const datasetIdForEstimate = manual ? manualId.trim() : pickedDs?.id ?? "";
 
-  const runEstimate = useMutation({
-    mutationFn: () => api.trainEstimate({
-      base_model: picked?.base, dataset_id: datasetIdForEstimate || undefined,
-      method, epochs: num(epochs) ?? 1, seq_len: num(seqLen) ?? 2048,
-      batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
-    }),
-    onSuccess: (d) => { setEstimate(d); setFtError(""); },
-    onError: (e) => { setFtError(errText(e)); setEstimate(null); },
+  // Live estimate: recomputes (debounced) as the wizard settings change; shown in the sticky left panel.
+  const estInput = {
+    base_model: picked?.base, dataset_id: datasetIdForEstimate || undefined,
+    rows: pickedDs?.splits?.[split], method, epochs: num(epochs) ?? 1,
+    seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
+  };
+  const estKey = JSON.stringify(estInput);
+  const debouncedEstKey = useDebounced(estKey, 500);
+  const liveEstimate = useQuery({
+    queryKey: ["train-estimate-live", debouncedEstKey],
+    queryFn: () => api.trainEstimate(JSON.parse(debouncedEstKey) as Record<string, unknown>),
+    enabled: !!picked && datasetReady,
+    staleTime: 30_000,
   });
+  const estimate = liveEstimate.data ?? null;
 
   const launchFinetune = useMutation({
     mutationFn: () => api.trainFinetune({
-      base_model: picked?.base ?? "", method, backend, dataset: datasetBody(),
+      base_model: picked?.base ?? "", method, backend, gguf: !!picked?.gguf, dataset: datasetBody(),
       epochs: num(epochs) ?? 1, lr: num(lr), rank: num(rank) ?? 16,
       seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
       packing, output_format: outputFormat, ...(outputFormat === "gguf" ? { quant } : {}),
@@ -249,8 +257,8 @@ export default function Train() {
   );
 
   return (
-    <div className="space-y-6 p-5 sm:p-6">
-      <div>
+    <div className="p-5 sm:p-6">
+      <div className="mb-6">
         <div className="flex items-center gap-2">
           <GraduationCap className="size-5 text-signal" />
           <h1 className="display text-[26px] leading-tight">Train &amp; quantize</h1>
@@ -261,6 +269,58 @@ export default function Train() {
         </p>
       </div>
 
+      <div className="flex flex-col gap-6 lg:flex-row">
+        <aside className="w-full shrink-0 self-start lg:sticky lg:top-24 lg:w-80" aria-label="Live training estimate">
+          <div className="rounded-xl border border-line bg-bg-2 p-4">
+            <div className="flex items-center justify-between">
+              <h2 className="readout">Live estimate</h2>
+              <button type="button" aria-label="Refresh estimate" disabled={!picked || !datasetReady || liveEstimate.isFetching}
+                onClick={() => liveEstimate.refetch()}
+                className="rounded-md border border-line p-1.5 text-fg-2 hover:border-line-2 hover:text-fg disabled:opacity-40">
+                <RefreshCw className={cx("size-3.5", liveEstimate.isFetching && "animate-spin")} />
+              </button>
+            </div>
+            {!picked || !datasetReady ? (
+              <p className="mt-2 text-[12.5px] leading-relaxed text-fg-3">
+                Pick a model (step 1) and a dataset (step 2). The estimate appears here and updates live
+                as you tweak settings — time, VRAM and RAM fit included.
+              </p>
+            ) : liveEstimate.isFetching && !estimate ? (
+              <p className="mt-2 flex items-center gap-2 text-[12.5px] text-fg-3"><Loader className="size-3.5 animate-spin" /> Estimating…</p>
+            ) : liveEstimate.error ? (
+              <p className="mt-2 text-[12.5px] text-tight">{errText(liveEstimate.error)}</p>
+            ) : estimate ? (
+              <div className={cx("mt-2 space-y-2.5 text-[12.5px]", liveEstimate.isFetching && "opacity-60")}>
+                <div>
+                  <div className="font-mono text-[22px] leading-tight">{duration(estimate.est_seconds)}</div>
+                  <div className="text-fg-3">estimated training time · {estimate.method} · {estimate.epochs} epoch(s)</div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <span className={cx("rounded-[5px] px-1.5 py-px text-[11.5px] font-medium",
+                    estimate.fits ? "bg-signal-soft text-signal" : "bg-tight-soft text-tight")}>
+                    VRAM {estimate.fits ? "fits" : "too much"}
+                  </span>
+                  <span className={cx("rounded-[5px] px-1.5 py-px text-[11.5px] font-medium",
+                    estimate.ram_fits ? "bg-signal-soft text-signal" : "bg-tight-soft text-tight")}>
+                    RAM {estimate.ram_fits ? "fits" : "too much"}
+                  </span>
+                </div>
+                <dl className="space-y-1 font-mono text-[12px] text-fg-2">
+                  <div className="flex justify-between"><dt className="text-fg-3">VRAM</dt><dd>≈{estimate.est_vram_gb} GB <span className="text-fg-3">/ {estimate.free_vram_gb} free</span></dd></div>
+                  <div className="flex justify-between"><dt className="text-fg-3">RAM</dt><dd>≈{estimate.est_ram_gb} GB <span className="text-fg-3">/ {estimate.free_ram_gb} free</span></dd></div>
+                  <div className="flex justify-between"><dt className="text-fg-3">Tokens</dt><dd>{estimate.total_tokens.toLocaleString()}</dd></div>
+                  <div className="flex justify-between"><dt className="text-fg-3">Steps</dt><dd>{estimate.steps.toLocaleString()}</dd></div>
+                  <div className="flex justify-between"><dt className="text-fg-3">Rows</dt><dd>{estimate.rows.toLocaleString()} <span className="text-fg-3">({estimate.rows_source})</span></dd></div>
+                  <div className="flex justify-between"><dt className="text-fg-3">Per example</dt><dd>{estimate.tokens_per_example} tok</dd></div>
+                  <div className="flex justify-between"><dt className="text-fg-3">Hardware</dt><dd>{estimate.gpus}× GPU @ {estimate.gpu_tflops} TFLOPS</dd></div>
+                </dl>
+                <p className="text-[11px] leading-relaxed text-fg-3">{estimate.assumptions}</p>
+              </div>
+            ) : null}
+          </div>
+        </aside>
+
+        <div className="min-w-0 flex-1 space-y-6">
       <ol className="flex flex-wrap gap-2" aria-label="Training steps">
         {steps.map((label, i) => (
           <li key={label}>
@@ -291,6 +351,7 @@ export default function Train() {
               <Check className="size-4 text-signal" />
               <span className="font-medium">{picked.label}</span>
               <span className="min-w-0 truncate font-mono text-[12px] text-fg-2">{picked.detail}</span>
+              {picked.gguf && <span className="shrink-0 rounded-[5px] bg-panel-3 px-1.5 py-px text-[11px] text-fg-2">GGUF · trains safetensors twin</span>}
               <button type="button" className="ml-auto text-[12px] text-fg-2 underline underline-offset-2" onClick={() => setPicked(null)}>Change</button>
             </div>
           )}
@@ -301,24 +362,12 @@ export default function Train() {
               {hfResults.isFetching && !hfResults.data && <p className="flex items-center gap-2 text-[13px] text-fg-3"><Loader className="size-4 animate-spin" /> Searching…</p>}
               <div className="max-h-[420px] space-y-1.5 overflow-y-auto pr-1 scroll-thin">
                 {(hfResults.data?.items ?? []).map((item) => {
-                  const verdict = trainableVerdict(item.engine, item.id);
-                  return (
-                    <div key={item.key}>
-                      {modelRow(item.key, item.name,
-                        [item.id, item.params ? paramsLabel(item.params) : null, item.size ? bytes(item.size) : null].filter(Boolean).join(" · "),
-                        verdict.ok ? (item.engine_label ?? item.engine) : "GGUF — can't train",
-                        () => pickCatalog(item),
-                        picked?.base === item.id)}
-                      {!verdict.ok && (
-                        <div className="mt-1 flex flex-wrap items-center gap-2 pl-3 text-[12px] text-fg-3">
-                          <span>{verdict.reason}</span>
-                          <button type="button" className="font-medium text-signal underline underline-offset-2" onClick={() => findSafetensors(item)}>
-                            Find the safetensors version
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
+                  const gguf = isGgufRef(item.engine, item.id);
+                  return modelRow(item.key, item.name,
+                    [item.id, item.params ? paramsLabel(item.params) : null, item.size ? bytes(item.size) : null].filter(Boolean).join(" · "),
+                    gguf ? "GGUF → twin" : (item.engine_label ?? item.engine),
+                    () => pickCatalog(item),
+                    picked?.base === item.id);
                 })}
                 {debouncedHf.trim().length >= 2 && hfResults.data?.items.length === 0 && !hfResults.isFetching && (
                   <p className="text-[13px] text-fg-3">No models found for “{debouncedHf}”.</p>
@@ -421,9 +470,10 @@ export default function Train() {
                 <option value="full">Full fine-tune</option>
               </Select>
             </Field>
-            <Field label="Backend" hint="Auto uses Unsloth when available (~2× faster, less VRAM), otherwise the HF Trainer.">
+            <Field label="Backend" hint="Auto: GGUF models train on their own dequantized weights (QLoRA) or natively when small; safetensors models use Unsloth/HF. llama.cpp native is full fine-tune on raw text, weights in RAM.">
               <Select value={backend} onChange={(e) => setBackend(e.target.value)}>
-                <option value="auto">Auto (Unsloth if installed)</option>
+                <option value="auto">Auto (recommended)</option>
+                <option value="llama">llama.cpp native (GGUF, full FT)</option>
                 <option value="unsloth">Unsloth</option>
                 <option value="hf">Hugging Face Trainer</option>
               </Select>
@@ -432,7 +482,7 @@ export default function Train() {
               <Select value={outputFormat} onChange={(e) => setOutputFormat(e.target.value as typeof outputFormat)}>
                 <option value="gguf">GGUF (quantized, deployable)</option>
                 <option value="merged">Merged safetensors</option>
-                <option value="adapter">Adapter only</option>
+                <option value="adapter">Adapter (GGUF adapter for GGUF bases)</option>
               </Select>
             </Field>
             {outputFormat === "gguf" && (
@@ -465,6 +515,16 @@ export default function Train() {
           <h2 className="readout mb-3">4 · Review &amp; launch</h2>
           <dl className="grid gap-x-6 gap-y-2 text-[13.5px] sm:grid-cols-[180px_1fr]">
             <dt className="text-fg-3">Base model</dt><dd className="break-all font-mono text-[12.5px]">{picked?.base}</dd>
+            {picked?.gguf && (
+              <>
+                <dt className="text-fg-3">Training source</dt>
+                <dd>
+                  The GGUF&apos;s own weights: dequantized exactly (1-bit values expanded), adapter trained
+                  with the base frozen, then served on the frozen GGUF via <code className="font-mono">--lora</code> —
+                  or natively fine-tuned when the model is small enough. No external full-precision repo needed.
+                </dd>
+              </>
+            )}
             <dt className="text-fg-3">Dataset</dt><dd className="break-all font-mono text-[12.5px]">{manualPath.trim() && !manualId.trim() ? manualPath : `${datasetIdForEstimate} · ${split}`}</dd>
             <dt className="text-fg-3">Method</dt><dd>{method} · {backend} backend</dd>
             <dt className="text-fg-3">Run</dt><dd>{epochs} epoch(s) · lr {lr || "auto"} · seq {seqLen} · batch {batchSize}×{gradAccum}{packing ? " · packed" : ""}</dd>
@@ -472,33 +532,11 @@ export default function Train() {
           </dl>
           {ftError && <p className="mt-3 text-[13px] text-worst">{ftError}</p>}
           <div className="mt-4 flex flex-wrap gap-2">
-            <Button variant="outline" onClick={() => runEstimate.mutate()} disabled={runEstimate.isPending}>
-              {runEstimate.isPending ? <Loader className="size-4 animate-spin" /> : <Calculator className="size-4" />} Estimate time
-            </Button>
             <Button variant="primary" onClick={() => launchFinetune.mutate()} disabled={launchFinetune.isPending || !picked}>
               {launchFinetune.isPending ? <Loader className="size-4 animate-spin" /> : <Play className="size-4" />} Start fine-tune
             </Button>
           </div>
-          {estimate && (
-            <div className="mt-4 rounded-xl border border-line bg-panel p-4 text-[13px]">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium">Estimated {duration(estimate.est_seconds)}</span>
-                <span className={cx("rounded-[5px] px-1.5 py-px text-[11px] font-medium",
-                  estimate.fits ? "bg-signal-soft text-signal" : "bg-tight-soft text-tight")}>
-                  {estimate.fits ? "Fits free VRAM" : "May exceed free VRAM — use QLoRA or a smaller seq len"}
-                </span>
-              </div>
-              <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[12px] text-fg-2 sm:grid-cols-3">
-                <span>{estimate.total_tokens.toLocaleString()} tokens</span>
-                <span>{estimate.steps.toLocaleString()} steps</span>
-                <span>≈{estimate.est_vram_gb} GB VRAM</span>
-                <span>{estimate.rows.toLocaleString()} rows ({estimate.rows_source})</span>
-                <span>{estimate.tokens_per_example} tok/example</span>
-                <span>{estimate.gpus}× GPU @ {estimate.gpu_tflops} TFLOPS</span>
-              </div>
-              <p className="mt-2 text-[11.5px] text-fg-3">{estimate.assumptions}</p>
-            </div>
-          )}
+          <p className="mt-2 text-[12px] text-fg-3">Time, VRAM and RAM estimates update live in the panel on the left as you change settings.</p>
         </section>
       )}
 
@@ -560,6 +598,8 @@ export default function Train() {
           (e.g. Q8_0 → Q3_K_M to fit a T4) uses the same path.
         </p>
       </section>
+        </div>
+      </div>
     </div>
   );
 }

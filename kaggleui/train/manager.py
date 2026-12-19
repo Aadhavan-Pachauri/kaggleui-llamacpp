@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
 from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import httpx
 
 from ..catalog import hf
 from ..engines import llamacpp
@@ -27,6 +30,55 @@ TRAIN_PACKAGES = [
     "huggingface_hub>=0.24", "safetensors", "sentencepiece", "numpy",
     "bitsandbytes>=0.43; sys_platform != 'darwin'",
 ]
+
+_QUANT_TAIL_RE = re.compile(r"[-_](?:I?Q\d.*|PTQ\d.*|PQ\d.*|MXFP4.*|F16|BF16)$", re.I)
+_GGUF_SUFFIX_RE = re.compile(r"[-_]gguf$", re.I)
+
+
+def stem_name(ref: str) -> str:
+    """Model name used to look for a safetensors twin: owner/quant/GGUF suffixes stripped."""
+    name = Path(ref).name
+    if name.lower().endswith(".gguf"):
+        name = name[:-5]
+    name = _QUANT_TAIL_RE.sub("", name)
+    name = _GGUF_SUFFIX_RE.sub("", name)
+    return name.strip("-_ ")
+
+
+def _name_tokens(name: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9]+", name.lower()) if t and t != "gguf"}
+
+
+def _token_score(a: str, b: str) -> float:
+    ta, tb = _name_tokens(a), _name_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+class _NativeTooBig(RuntimeError):
+    """Native llama-finetune would not fit in RAM; auto mode falls back to the dequantize path."""
+
+
+_QUANT_TOKEN_RE = re.compile(r"(?:^|[-_])(?:I?Q\d|PTQ\d|PQ\d|MXFP4)", re.I)
+
+
+def _is_quantized_gguf_name(name: str) -> bool:
+    return bool(_QUANT_TOKEN_RE.search(name))
+
+
+def build_native_cmd(binary: str, model: str, data_file: str, out_file: str, *, epochs: float = 1,
+                     lr: float | None = None, seq_len: int = 2048, batch_size: int = 1,
+                     n_gpu_layers: int = 999, optimizer: str = "adamw") -> list[str]:
+    """llama-finetune command line (flags verified against llama.cpp's common arg parser)."""
+    ubatch = max(32, min(512, int(seq_len)))
+    cmd = [binary, "--model", str(model), "--file", str(data_file), "-o", str(out_file),
+           "-ngl", str(int(n_gpu_layers)), "-c", str(int(seq_len)),
+           "-b", str(int(seq_len) * max(1, int(batch_size))), "-ub", str(ubatch),
+           "--epochs", str(max(1, int(round(float(epochs))))), "-opt", optimizer, "-val-split", "0"]
+    if lr:
+        cmd += ["-lr", str(float(lr))]
+    return cmd
 
 
 class TrainManager:
@@ -120,6 +172,246 @@ class TrainManager:
             script = str(src / "convert_hf_to_gguf.py")
         return qbin, script
 
+    async def _has_safetensors(self, repo_id: str) -> bool:
+        try:
+            siblings = await repo_files(repo_id)
+        except Exception:  # noqa: BLE001 - probe only
+            return False
+        return any(s.get("rfilename", "").endswith(".safetensors") for s in siblings)
+
+    async def _find_twin(self, ctx: EngineContext, base: str) -> str | None:
+        """Best full-precision (safetensors) Hugging Face repo matching a GGUF reference."""
+        stem = stem_name(base)
+        if "/" in base and not Path(base).exists():  # same-owner candidate first
+            owner = base.split("/", 1)[0]
+            same_owner = f"{owner}/{stem}"
+            if same_owner != base and await self._has_safetensors(same_owner):
+                ctx.log(f"GGUF twin: {same_owner} (same owner)")
+                return same_owner
+        try:
+            async with httpx.AsyncClient(timeout=20) as c:
+                r = await c.get("https://huggingface.co/api/models",
+                                params={"search": stem, "limit": 30, "sort": "downloads", "direction": -1})
+                if r.status_code != 200:
+                    return None
+                candidates = [d.get("id") for d in r.json() if d.get("id") and d["id"] != base]
+        except httpx.HTTPError:
+            return None
+        scored = sorted(candidates, key=lambda cid: _token_score(stem, cid.split("/")[-1]), reverse=True)
+        for cid in scored[:5]:
+            if _token_score(stem, cid.split("/")[-1]) < 0.5:
+                continue
+            if await self._has_safetensors(cid):
+                ctx.log(f"GGUF twin: {cid} (safetensors original of {base})")
+                return cid
+        return None
+
+    async def _resolve_base(self, ctx: EngineContext, base: str) -> str:
+        """Training needs safetensors weights: GGUF refs resolve to their full-precision twin."""
+        path = Path(base)
+        if path.is_dir():
+            return base
+        if path.is_file() or base.lower().endswith(".gguf"):
+            twin = await self._find_twin(ctx, base)
+            if twin:
+                return twin
+            raise RuntimeError(
+                f"Couldn't find a safetensors (full-precision) twin for GGUF model {base} on Hugging Face. "
+                "Fine-tune its safetensors repo instead (search the same model name without the GGUF quant).")
+        fetch_failed = False
+        try:
+            siblings = await repo_files(base)
+        except Exception:  # noqa: BLE001 - repo may not exist, or the network is down
+            siblings = []
+            fetch_failed = True
+        if any(s.get("rfilename", "").endswith(".safetensors") for s in siblings):
+            return base
+        # No safetensors here (GGUF-only release, missing repo, or unreachable Hub): find the twin.
+        twin = await self._find_twin(ctx, base)
+        if twin:
+            return twin
+        if fetch_failed:
+            raise RuntimeError(
+                f"Couldn't reach Hugging Face repo {base} and found no safetensors twin matching "
+                f"{stem_name(base)}. Check the model name and the notebook's Internet setting.")
+        raise RuntimeError(
+            f"{base} only ships GGUF weights, which can't be fine-tuned directly, and no matching "
+            "safetensors repo was found on Hugging Face. Pick the full-precision repo as the base model; "
+            "the result can still be quantized back to GGUF (including PQ2_0/PTQ1_0 for PrismML models).")
+
+    async def _is_gguf_ref(self, ctx: EngineContext, base: str, hint: bool) -> bool:
+        if hint or base.lower().endswith(".gguf"):
+            return True
+        path = Path(base)
+        if path.is_file():
+            return path.suffix.lower() == ".gguf"
+        if path.is_dir():
+            has_gguf = any(p.suffix.lower() == ".gguf" for p in path.rglob("*.gguf"))
+            has_st = any(p.suffix.lower() == ".safetensors" for p in path.rglob("*.safetensors"))
+            return has_gguf and not has_st
+        try:
+            siblings = await repo_files(base)
+        except Exception:  # noqa: BLE001
+            return False
+        names = [s.get("rfilename", "").lower() for s in siblings]
+        return any(n.endswith(".gguf") for n in names) and not any(n.endswith(".safetensors") for n in names)
+
+    def _prism_flavor(self, *refs: str) -> str:
+        return "llama_cpp_prism" if any(
+            hf.is_prism_quant(r) or "bonsai" in r.lower() or "prism" in r.lower() for r in refs) else "llama_cpp"
+
+    async def _dequantize_to_hf(self, job: dict, ctx: EngineContext, base: str) -> tuple[str, str]:
+        """GGUF -> F16 (fork quantizer) -> HF safetensors dir: train on the GGUF's own weights."""
+        _src, gguf_file = await self._resolve_source(ctx, base, None)
+        if not gguf_file:
+            raise RuntimeError(f"No GGUF file found for {base}; native/dequantize training needs a GGUF base.")
+        flavor = self._prism_flavor(base, gguf_file)
+        qbin, script = await self._tools(ctx, flavor)
+        job_dir = Path(job["job_dir"])
+        f16 = job_dir / "dequantized-f16.gguf"
+        self._on_line(job["id"], f"Dequantizing {Path(gguf_file).name} to F16 with the "
+                                 f"{'PrismML' if flavor.endswith('prism') else 'llama.cpp'} quantizer "
+                                 "(this is the exact 1-bit/quantized weights, expanded)")
+        rc = await run_cmd([qbin, gguf_file, str(f16), "F16"], on_line=ctx.log)
+        if rc != 0:
+            raise RuntimeError(f"Dequantization failed (exit {rc}); see the log above")
+        py = await self._python(ctx)
+        gguf_py_dir = str(Path(script).parent / "gguf-py")
+        out_dir = job_dir / "hf-model"
+        conv_spec = {"kind": "gguf_to_hf", "gguf_path": str(f16), "output_dir": str(out_dir),
+                     "gguf_py_dir": gguf_py_dir}
+        spec_file = job_dir / "dequantize-spec.json"
+        spec_file.write_text(json.dumps(conv_spec))
+        rc = await run_cmd([py, "-m", "kaggleui.train.worker", str(spec_file)],
+                           env=ctx.env({"PYTHONPATH": worker_pythonpath(ctx)}), on_line=ctx.log)
+        f16.unlink(missing_ok=True)
+        if rc != 0:
+            raise RuntimeError("GGUF→HF conversion failed (see log). Supported: llama/qwen-family "
+                               "architectures with BPE tokenizers.")
+        self._on_line(job["id"], f"Converted GGUF weights to {out_dir} for training")
+        return str(out_dir), gguf_file
+
+    async def _convert_adapter_to_gguf(self, job: dict, ctx: EngineContext, spec: dict) -> None:
+        """Export the trained HF LoRA adapter as a GGUF adapter for `--lora` on the frozen GGUF base."""
+        adapter_dir = Path(job["output"]) if job.get("output") and Path(job["output"]).is_dir() \
+            else Path(spec["output_dir"]) / "adapter"
+        if not (adapter_dir / "adapter_model.safetensors").exists() \
+                and not (adapter_dir / "adapter_model.bin").exists():
+            self._on_line(job["id"], f"No HF adapter found at {adapter_dir}; keeping it as-is")
+            return
+        _qbin, script = await self._tools(ctx, "llama_cpp")
+        py = await self._python(ctx)
+        out = Path(spec["output_dir"]) / "adapter.gguf"
+        self._on_line(job["id"], "Converting LoRA adapter to GGUF for --lora serving")
+        rc = await run_cmd([py, script, str(adapter_dir), "--outfile", str(out), "--outtype", "f32",
+                            "--base", str(spec["base_model"])],
+                           env=ctx.env({"PYTHONPATH": worker_pythonpath(ctx)}), on_line=ctx.log)
+        if rc != 0:
+            self._on_line(job["id"], "Adapter GGUF conversion failed (see log); the HF adapter is still in the output dir")
+            return
+        job["output_gguf"] = str(out)
+        job["output"] = str(out)
+        base_ref = job.get("adapter_base") or ""
+        job["engine"] = "llama_cpp_prism" if self._prism_flavor(base_ref).endswith("prism") else "llama_cpp"
+
+    async def _run_native(self, job: dict, spec: dict, ctx: EngineContext, base: str) -> None:
+        """llama-finetune on the GGUF itself (F16), then requantize. Raises _NativeTooBig if it cannot fit."""
+        _src, gguf_file = await self._resolve_source(ctx, base, spec.get("variant"))
+        if not gguf_file:
+            raise RuntimeError("Native llama.cpp training needs a GGUF base model "
+                               "(this reference has no .gguf file).")
+        flavor = self._prism_flavor(base, gguf_file, spec.get("quant") or "")
+        job["engine"] = flavor
+        ram_gb = ctx.hw.ram_available / 1e9
+        optimizer = spec.get("native_optimizer") or "adamw"
+        from .estimate import parse_params_b
+
+        params_b = parse_params_b(base) or parse_params_b(str(gguf_file))
+        if params_b:
+            # llama-finetune trains every weight: F16 weights + grads + optimizer state, in RAM.
+            need_gb = params_b * (12.0 if optimizer == "adamw" else 4.5)
+            if need_gb > ram_gb * 0.85:
+                raise _NativeTooBig(
+                    f"Native full fine-tune of a ~{params_b:g}B model needs ≈{need_gb:.0f} GB RAM "
+                    f"(F16 weights + optimizer); this machine has {ram_gb:.0f} GB.")
+        qbin, _script = await self._tools(ctx, flavor)
+        model_file = gguf_file
+        job_dir = Path(job["job_dir"])
+        f16_path: Path | None = None
+        if _is_quantized_gguf_name(Path(gguf_file).name):
+            f16_path = job_dir / "dequantized-f16.gguf"
+            self._on_line(job["id"], f"Dequantizing {Path(gguf_file).name} to F16 for native training")
+            rc = await run_cmd([qbin, gguf_file, str(f16_path), "F16"], on_line=ctx.log)
+            if rc != 0:
+                raise RuntimeError(f"Dequantization failed (exit {rc})")
+            model_file = str(f16_path)
+        f16_gb = Path(model_file).stat().st_size / 1e9
+        need_gb = f16_gb * (6.0 if optimizer == "adamw" else 2.25)
+        if need_gb > ram_gb * 0.85:
+            if f16_path:
+                f16_path.unlink(missing_ok=True)
+            raise _NativeTooBig(
+                f"Native full fine-tune needs ≈{need_gb:.0f} GB RAM for a {f16_gb:.0f} GB F16 model; "
+                f"this machine has {ram_gb:.0f} GB.")
+        # Prepare the plain-text dataset with the training worker (HF datasets -> text file).
+        py = await self._python(ctx)
+        data_txt = job_dir / "data.txt"
+        prep_spec = {"kind": "prep_text", "dataset": spec["dataset"], "output_path": str(data_txt)}
+        prep_file = job_dir / "prep-spec.json"
+        prep_file.write_text(json.dumps(prep_spec))
+        self._on_line(job["id"], "Preparing training text from the dataset")
+        rc = await run_cmd([py, "-m", "kaggleui.train.worker", str(prep_file)],
+                           env=ctx.env({"PYTHONPATH": worker_pythonpath(ctx)}), on_line=ctx.log)
+        if rc != 0:
+            raise RuntimeError("Dataset preparation failed (see log)")
+        train_bin = await llamacpp.training_binary(ctx, flavor)
+        out_raw = job_dir / "trained-f16.gguf"
+        cmd = build_native_cmd(train_bin, model_file, str(data_txt), str(out_raw),
+                               epochs=float(spec.get("epochs") or 1),
+                               lr=spec.get("lr") if spec.get("_lr_explicit") else None,
+                               seq_len=int(spec.get("seq_len") or 2048),
+                               batch_size=int(spec.get("batch_size") or 1),
+                               n_gpu_layers=999 if ctx.gpus else 0, optimizer=optimizer)
+        job["status"] = "running"
+        job["started_at"] = time.time()
+        job["phase"] = "training (llama.cpp native)"
+
+        def on_line(line: str) -> None:
+            self._on_line(job["id"], line)
+            m = re.search(r"loss[^\d]*([0-9]+(?:\.[0-9]*)?(?:[eE][-+]?\d+)?)", line, re.I)
+            if m:
+                try:
+                    job["loss"] = float(m.group(1))
+                except ValueError:
+                    pass
+
+        proc = ManagedProcess(f"train-{job['id']}", cmd, env=ctx.env(),
+                              log_path=job_dir / "worker.log", on_line=on_line)
+        self._procs[job["id"]] = proc
+        await proc.start()
+        rc = await proc.wait()
+        self._procs.pop(job["id"], None)
+        if rc != 0:
+            raise RuntimeError(f"llama-finetune exited ({rc}): " + " | ".join(list(proc.tail)[-3:]))
+        quant = str(spec.get("quant") or "Q4_K_M").upper()
+        if quant == "F16":
+            out_gguf = job_dir / "model-F16.gguf"
+            out_raw.replace(out_gguf)
+        else:
+            q_flavor = "llama_cpp_prism" if hf.is_prism_quant(quant) else "llama_cpp"
+            qqbin, _s = await self._tools(ctx, q_flavor)
+            out_gguf = job_dir / f"model-{quant}.gguf"
+            self._on_line(job["id"], f"Quantizing trained model to {quant}")
+            rc = await run_cmd([qqbin, str(out_raw), str(out_gguf), quant], on_line=ctx.log)
+            if rc != 0:
+                raise RuntimeError(f"Requantization to {quant} failed (exit {rc})")
+            out_raw.unlink(missing_ok=True)
+            job["engine"] = q_flavor
+        if f16_path:
+            f16_path.unlink(missing_ok=True)
+        job["output_gguf"] = str(out_gguf)
+        job["output"] = str(out_gguf)
+
     def _spawn(self, job: dict, spec: dict, py: str) -> ManagedProcess:
         job_dir = Path(job["job_dir"])
         spec_file = job_dir / "spec.json"
@@ -174,18 +466,14 @@ class TrainManager:
         ds_path = str(dataset.get("path") or body.get("dataset_path") or "").strip()
         if not base:
             raise ValueError("base_model is required")
-        if base.lower().endswith(".gguf"):
-            raise ValueError("A .gguf file can't be fine-tuned directly. Pick the full-precision "
-                             "(safetensors) Hugging Face repo as the base; the result can be quantized "
-                             "to GGUF (including PQ2_0/PTQ1_0 for PrismML models) afterwards.")
         if not ds_id and not ds_path:
             raise ValueError("A dataset is required: dataset_id (Hugging Face) or dataset_path (local JSONL)")
         method = str(body.get("method") or "lora").lower()
         if method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}")
         backend = str(body.get("backend") or "auto").lower()
-        if backend not in ("auto", "hf", "unsloth"):
-            raise ValueError("backend must be auto, hf or unsloth")
+        if backend not in ("auto", "hf", "unsloth", "llama"):
+            raise ValueError("backend must be auto, hf, unsloth or llama")
         output_format = str(body.get("output_format") or "adapter").lower()
         if output_format not in ("adapter", "merged", "gguf"):
             raise ValueError("output_format must be adapter, merged or gguf")
@@ -208,18 +496,63 @@ class TrainManager:
             "trust_remote_code": bool(body.get("trust_remote_code")),
             "backend": backend, "packing": bool(body.get("packing", True)),
             "group_by_length": bool(body.get("group_by_length", True)),
+            "gguf_hint": bool(body.get("gguf")), "variant": body.get("variant"),
+            "_lr_explicit": body.get("lr") is not None,
+            "native_optimizer": "sgd" if str(body.get("native_optimizer") or body.get("optimizer") or "").lower().startswith("sgd") else "adamw",
             "output_format": output_format, "quant": quant,
             "output_dir": str(job_dir),
         }
         job = self._new_job("finetune", spec, {"label": f"{method} · {base}", "method": method,
                                               "backend": backend, "base_model": base, "dataset": ds_id or ds_path,
+                                              "gguf": bool(body.get("gguf")), "adapter_base": None,
+                                              "resolved_base": None,
                                               "output_format": output_format, "quant": quant if output_format == "gguf" else None})
         spec["output_dir"] = job["job_dir"]
 
         async def prepare() -> None:
             try:
+                ctx0 = self._ctx(job["id"])
+                job["status"] = "running"
+                job["started_at"] = time.time()
+                is_gguf = await self._is_gguf_ref(ctx0, base, bool(spec.get("gguf_hint")))
+                job["gguf"] = is_gguf
+                effective = backend
+                if backend == "auto" and is_gguf:
+                    effective = "llama"
+                if effective == "llama":
+                    try:
+                        await self._run_native(job, spec, ctx0, base)
+                        job["status"] = "done"
+                        job["finished_at"] = time.time()
+                        self.state.bus.publish("train", self.public(job))
+                        return
+                    except _NativeTooBig as exc:
+                        self._on_line(job["id"], f"Native llama.cpp training won't fit here ({exc}). "
+                                                 "Falling back to training on the GGUF's own dequantized weights (QLoRA).")
+                        effective = "hf"
+                # HF-family paths (safetensors base, twin resolution, or dequantized GGUF weights).
+                if is_gguf:
+                    if backend in ("hf", "unsloth"):
+                        try:
+                            resolved = await self._resolve_base(ctx0, base)
+                            spec["base_model"] = resolved
+                            job["resolved_base"] = resolved
+                            self._on_line(job["id"], f"Training the safetensors original {resolved} (base was GGUF {base})")
+                        except RuntimeError:
+                            resolved, gguf_file = await self._dequantize_to_hf(job, ctx0, base)
+                            spec["base_model"] = resolved
+                            job["resolved_base"] = resolved
+                            job["adapter_base"] = gguf_file
+                    else:  # auto (native diverted): train on the GGUF's own dequantized weights
+                        resolved, gguf_file = await self._dequantize_to_hf(job, ctx0, base)
+                        spec["base_model"] = resolved
+                        job["resolved_base"] = resolved
+                        job["adapter_base"] = gguf_file
+                else:
+                    resolved = await self._resolve_base(ctx0, base)
+                    spec["base_model"] = resolved
+                    job["resolved_base"] = resolved
                 if backend == "unsloth":
-                    ctx0 = self._ctx(job["id"])
                     py0 = await self._python(ctx0)
                     self._on_line(job["id"], "Installing Unsloth into the training environment (first time only)")
                     try:
@@ -229,15 +562,23 @@ class TrainManager:
                         spec["backend"] = "hf"
                 if output_format == "gguf":
                     engine = "llama_cpp_prism" if hf.is_prism_quant(quant) else "llama_cpp"
-                    ctx = self._ctx(job["id"])
-                    qbin, script = await self._tools(ctx, engine)
+                    qbin, script = await self._tools(ctx0, engine)
                     spec.update(quantize_binary=qbin, convert_script=script)
                     job["engine"] = engine
                 await self._run(job, spec)
+                if job["status"] == "done" and is_gguf and method in ("lora", "qlora") \
+                        and output_format == "adapter":
+                    await self._convert_adapter_to_gguf(job, ctx0, spec)
+                    self.state.bus.publish("train", self.public(job))
             except Exception as exc:  # noqa: BLE001
                 job["status"] = "failed"
+                job["finished_at"] = time.time()
                 job["message"] = f"{type(exc).__name__}: {exc}"
                 self._on_line(job["id"], f"ERROR: {job['message']}")
+            finally:
+                if job["status"] in ("done", "failed"):
+                    job["finished_at"] = job.get("finished_at") or time.time()
+                    self.state.bus.publish("train", self.public(job))
 
         asyncio.create_task(prepare())
         return self.public(job)

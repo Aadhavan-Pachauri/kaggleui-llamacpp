@@ -64,11 +64,16 @@ def estimate_training(*, params_b: float, rows: int, epochs: float = 1.0, seq_le
     bytes_per_param = {"full": 16.0, "lora": 2.5, "qlora": 0.9}[method]
     est_vram_gb = params_b * bytes_per_param + 1.0 + seq_len / 8192.0  # activations + CUDA context, rough
     steps = math.ceil(rows * float(epochs) / max(1, int(batch_size) * int(grad_accum)))
+    # Host RAM: weights staging/master copies + tokenized dataset cache + runtime overhead.
+    ram_bytes_per_param = {"full": 6.0, "lora": 2.5, "qlora": 1.2}[method]
+    dataset_ram_gb = rows * tokens_per_example * 8 / 1e9
+    est_ram_gb = params_b * ram_bytes_per_param + dataset_ram_gb + 2.0
     return {
         "params_b": params_b, "rows": rows, "epochs": epochs, "method": method,
         "tokens_per_example": tokens_per_example, "total_tokens": int(total_tokens),
         "steps": steps, "est_seconds": round(seconds), "est_minutes": round(seconds / 60, 1),
         "est_hours": round(seconds / 3600, 2), "est_vram_gb": round(est_vram_gb, 1),
+        "est_ram_gb": round(est_ram_gb, 1),
         "gpu_tflops": gpu_tflops(gpu_name), "gpus": max(1, int(gpus)),
         "assumptions": "6*N*T FLOPs at 35% MFU; avg tokens/example capped by seq_len. "
                        "Real runs vary with packing, padding and hardware.",

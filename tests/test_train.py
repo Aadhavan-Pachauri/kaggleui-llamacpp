@@ -27,6 +27,7 @@ def test_estimate_memory_ordering():
     lora = estimate_training(params_b=8, rows=100, method="lora")
     qlora = estimate_training(params_b=8, rows=100, method="qlora")
     assert full["est_vram_gb"] > lora["est_vram_gb"] > qlora["est_vram_gb"]
+    assert full["est_ram_gb"] > lora["est_ram_gb"] > qlora["est_ram_gb"]
 
 
 def test_parse_params_b():
@@ -62,11 +63,78 @@ def test_estimate_endpoint_no_network(client, state):
     assert "fits" in data
 
 
-def test_finetune_rejects_gguf_base(client, state):
+def test_finetune_accepts_gguf_base_and_resolves_twin(client, state, monkeypatch):
+    # A GGUF repo that doesn't exist: accepted (never a bare 400), then the job fails
+    # with a resolution message instead of silently training something else.
+    monkeypatch.setenv("KAGGLEUI_TRAIN_PYTHON", sys.executable)
     r = client.post("/_kui/api/train/finetune", headers=_admin(state), json={
-        "base_model": "some/model.gguf", "method": "lora", "dataset_id": "x/y"})
-    assert r.status_code == 400
-    assert "gguf" in r.json()["detail"].lower()
+        "base_model": "some-owner/Some-Model-7B-GGUF", "method": "qlora", "gguf": True,
+        "dataset": {"id": "x/y"}, "output_format": "adapter"})
+    assert r.status_code == 200, r.text
+    job = r.json()
+    for _ in range(150):
+        jobs = client.get("/_kui/api/train", headers=_admin(state)).json()
+        cur = next(j for j in jobs if j["id"] == job["id"])
+        if cur["status"] in ("failed", "done", "stopped"):
+            break
+        time.sleep(0.2)
+    assert cur["status"] == "failed", cur
+    logs = client.get(f"/_kui/api/train/{job['id']}/logs", headers=_admin(state)).json()["lines"]
+    assert logs
+    text = " ".join([cur.get("message") or "", *logs]).lower()
+    assert "gguf" in text or "safetensors" in text or "error" in text
+
+
+def test_native_cmd_and_text_prep_helpers():
+    from kaggleui.train.manager import build_native_cmd
+    from kaggleui.train.worker import build_config_dict, map_tensor_name, row_to_text
+
+    cmd = build_native_cmd("/bin/llama-finetune", "m-f16.gguf", "data.txt", "out.gguf",
+                           epochs=2, lr=1e-5, seq_len=1024, batch_size=2, n_gpu_layers=999)
+    assert cmd[0] == "/bin/llama-finetune"
+    assert cmd[cmd.index("--model") + 1] == "m-f16.gguf"
+    assert cmd[cmd.index("-o") + 1] == "out.gguf"
+    assert cmd[cmd.index("--epochs") + 1] == "2"
+    assert cmd[cmd.index("-b") + 1] == "2048"
+    assert cmd[cmd.index("-lr") + 1] == "1e-05"
+
+    assert row_to_text({"text": "hello"}) == "hello"
+    assert row_to_text({"prompt": "Q?", "completion": "A."}) == "Q?A."
+    assert "user: hi" in row_to_text({"messages": [{"role": "user", "content": "hi"},
+                                                    {"role": "assistant", "content": "hey"}]})
+
+    assert map_tensor_name("token_embd.weight") == "model.embed_tokens.weight"
+    assert map_tensor_name("blk.3.attn_q.weight") == "model.layers.3.self_attn.q_proj.weight"
+    assert map_tensor_name("blk.0.ffn_down.weight") == "model.layers.0.mlp.down_proj.weight"
+    cfg = build_config_dict({"qwen3.embedding_length": 2560, "qwen3.block_count": 36,
+                             "qwen3.feed_forward_length": 9728, "qwen3.attention.head_count": 32,
+                             "qwen3.attention.head_count_kv": 8, "qwen3.context_length": 32768,
+                             "qwen3.attention.rope.dimension_count": 128}, "qwen3", 151936)
+    assert cfg["model_type"] == "qwen3" and cfg["num_hidden_layers"] == 36 and cfg["head_dim"] == 128
+
+
+def test_server_args_lora_adapters(paths, hw, tmp_path):
+    from kaggleui.engines.context import EngineContext
+    from kaggleui.engines.llamacpp import server_args
+    from kaggleui.schemas import DeploymentSpec
+
+    s = DeploymentSpec(modality="text", model={"source": "hf", "id": "org/m", "engine": "llama_cpp"},
+                       options={"lora_adapters": ["/tmp/adapter.gguf"], "lora_scale": 0.5})
+    ctx = EngineContext(paths=paths, dep_id="t", served_name="m", gpus=[0], hw=hw("t4x2"),
+                        log=lambda _l: None, progress=lambda *a: None, internal_key="k", main_port=1)
+    args = server_args(s, tmp_path / "m.gguf", 9000, ctx)
+    assert args[args.index("--lora") + 1] == "/tmp/adapter.gguf"
+    assert args[args.index("--lora-scale") + 1] == "0.5"
+
+
+def test_stem_name_and_token_score():
+    from kaggleui.train.manager import _token_score, stem_name
+
+    assert stem_name("unsloth/Qwen2.5-7B-Instruct-GGUF") == "Qwen2.5-7B-Instruct"
+    assert stem_name("/kaggle/input/Qwen2.5-7B-Instruct-Q4_K_M.gguf") == "Qwen2.5-7B-Instruct"
+    assert stem_name("prism-ml/Ternary-Bonsai-2.5-27B-GGUF") == "Ternary-Bonsai-2.5-27B"
+    assert _token_score("Qwen2.5-7B-Instruct", "Qwen2.5-7B-Instruct") == 1.0
+    assert _token_score("Qwen2.5-7B-Instruct", "Llama-3.1-8B") < 0.5
 
 
 def test_quantize_rejects_bad_target(client, state):

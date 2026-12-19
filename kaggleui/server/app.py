@@ -495,7 +495,9 @@ def create_app(state: AppState) -> FastAPI:
             gpus=max(1, len(snap.gpus)), gpu_name=(gpu.name if gpu else snap.accelerator_label),
             batch_size=int(body.get("batch_size") or 1), grad_accum=int(body.get("grad_accum") or 1))
         result.update({"rows_source": rows_source, "free_vram_gb": round(free_gb, 1),
-                       "fits": bool(free_gb and result["est_vram_gb"] <= free_gb)})
+                       "free_ram_gb": round(snap.ram_available / 1e9, 1),
+                       "fits": bool(free_gb and result["est_vram_gb"] <= free_gb),
+                       "ram_fits": bool(result["est_ram_gb"] <= snap.ram_available / 1e9)})
         return result
 
     @app.post("/_kui/api/train/finetune")

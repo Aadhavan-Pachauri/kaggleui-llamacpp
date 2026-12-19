@@ -259,12 +259,269 @@ def _collate(features, pad_id):
             "attention_mask": torch.tensor(attn)}
 
 
+def row_to_text(row: dict) -> str:
+    """Flatten one dataset row into plain training text (for llama-finetune's text dataset)."""
+    if isinstance(row.get("messages"), list):
+        lines = []
+        for m in row["messages"]:
+            if isinstance(m, dict):
+                content = m.get("content")
+                text = content if isinstance(content, str) else " ".join(
+                    p.get("text", "") for p in (content or []) if isinstance(p, dict))
+                lines.append(f"{m.get('role', 'user')}: {text}")
+        return "\n".join(lines)
+    if "prompt" in row and ("completion" in row or "response" in row or "output" in row):
+        return f"{row.get('prompt') or ''}{row.get('completion') or row.get('response') or row.get('output') or ''}"
+    if "instruction" in row:
+        text = str(row.get("instruction") or "")
+        if row.get("input"):
+            text += "\n" + str(row["input"])
+        return text + "\n" + str(row.get("output") or row.get("response") or "")
+    if isinstance(row.get("text"), str):
+        return row["text"]
+    for value in row.values():
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def run_prep_text(spec: dict) -> dict:
+    """Load a HF dataset / JSONL file and write one plain-text training file for llama-finetune."""
+    from datasets import load_dataset
+
+    ds_spec = spec["dataset"]
+    if ds_spec.get("kind") == "file":
+        ds = load_dataset("json", data_files=ds_spec["path"], split="train")
+    else:
+        ds = load_dataset(ds_spec["id"], ds_spec.get("name") or None, split=ds_spec.get("split") or "train")
+    texts = [t for t in (row_to_text(row) for row in ds) if t.strip()]
+    if not texts:
+        raise RuntimeError("Dataset produced no usable text (need text, prompt/completion, "
+                           "instruction/output, or messages columns)")
+    out = Path(spec["output_path"])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n\n".join(texts) + "\n", encoding="utf-8")
+    emit({"event": "dataset", "rows": len(texts)})
+    emit({"event": "done", "text_path": str(out), "rows": len(texts)})
+    return {"text_path": str(out), "rows": len(texts)}
+
+
+# -- GGUF (F16) -> Hugging Face safetensors conversion ------------------------------------------
+
+
+def map_tensor_name(name: str) -> str:
+    """GGUF tensor name -> Hugging Face state-dict name (llama/qwen family layout)."""
+    import re
+
+    if name == "token_embd.weight":
+        return "model.embed_tokens.weight"
+    if name == "output_norm.weight":
+        return "model.norm.weight"
+    if name == "output.weight":
+        return "lm_head.weight"
+    m = re.match(r"blk\.(\d+)\.(.+)$", name)
+    if not m:
+        raise RuntimeError(f"Unsupported GGUF tensor {name!r} (vision/mmproj tensors are not trainable text weights)")
+    i, rest = m.group(1), m.group(2)
+    table = {
+        "attn_norm.weight": f"model.layers.{i}.input_layernorm.weight",
+        "ffn_norm.weight": f"model.layers.{i}.post_attention_layernorm.weight",
+        "attn_q.weight": f"model.layers.{i}.self_attn.q_proj.weight",
+        "attn_k.weight": f"model.layers.{i}.self_attn.k_proj.weight",
+        "attn_v.weight": f"model.layers.{i}.self_attn.v_proj.weight",
+        "attn_output.weight": f"model.layers.{i}.self_attn.o_proj.weight",
+        "attn_q_norm.weight": f"model.layers.{i}.self_attn.q_norm.weight",
+        "attn_k_norm.weight": f"model.layers.{i}.self_attn.k_norm.weight",
+        "ffn_gate.weight": f"model.layers.{i}.mlp.gate_proj.weight",
+        "ffn_up.weight": f"model.layers.{i}.mlp.up_proj.weight",
+        "ffn_down.weight": f"model.layers.{i}.mlp.down_proj.weight",
+    }
+    if rest not in table:
+        raise RuntimeError(f"Unsupported GGUF tensor {name!r}")
+    return table[rest]
+
+
+ARCH_MAP = {
+    "llama": ("llama", "LlamaForCausalLM"),
+    "qwen2": ("qwen2", "Qwen2ForCausalLM"),
+    "qwen3": ("qwen3", "Qwen3ForCausalLM"),
+    "qwen": ("qwen2", "Qwen2ForCausalLM"),
+}
+
+
+def build_config_dict(meta: dict, arch: str, vocab_size: int) -> dict:
+    """Minimal HF config.json contents derived from GGUF metadata."""
+    if arch not in ARCH_MAP:
+        raise RuntimeError(f"Unsupported GGUF architecture {arch!r} for conversion; "
+                           f"supported: {', '.join(ARCH_MAP)}")
+    model_type, architecture = ARCH_MAP[arch]
+
+    def get(key, default=None):
+        value = meta.get(key, default)
+        return value
+
+    cfg: dict = {
+        "architectures": [architecture],
+        "model_type": model_type,
+        "hidden_size": int(get(f"{arch}.embedding_length", 0) or 0),
+        "intermediate_size": int(get(f"{arch}.feed_forward_length", 0) or 0),
+        "num_hidden_layers": int(get(f"{arch}.block_count", 0) or 0),
+        "num_attention_heads": int(get(f"{arch}.attention.head_count", 1) or 1),
+        "num_key_value_heads": int(get(f"{arch}.attention.head_count_kv", get(f"{arch}.attention.head_count", 1)) or 1),
+        "vocab_size": int(vocab_size),
+        "max_position_embeddings": int(get(f"{arch}.context_length", 2048) or 2048),
+        "rms_norm_eps": float(get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5) or 1e-5),
+        "rope_theta": float(get(f"{arch}.attention.rope.freq_base", 10000.0) or 10000.0),
+        "tie_word_embeddings": True,
+        "torch_dtype": "bfloat16",
+    }
+    head_dim = get(f"{arch}.attention.rope.dimension_count")
+    if head_dim:
+        cfg["head_dim"] = int(head_dim)
+    sliding = get(f"{arch}.attention.sliding_window")
+    if sliding:
+        cfg["sliding_window"] = int(sliding)
+        cfg["use_sliding_window"] = False
+    scaling_type = get(f"{arch}.rope.scaling.type")
+    scaling_factor = get(f"{arch}.rope.scaling.factor")
+    if scaling_type and str(scaling_type) not in ("none", "None") and scaling_factor:
+        cfg["rope_scaling"] = {"type": str(scaling_type), "factor": float(scaling_factor)}
+    if not cfg["hidden_size"] or not cfg["num_hidden_layers"]:
+        raise RuntimeError(f"GGUF metadata for {arch!r} is missing embedding_length/block_count")
+    return cfg
+
+
+def _as_str_list(value) -> list[str]:
+    out = []
+    for item in value or []:
+        if isinstance(item, bytes):
+            out.append(item.decode("utf-8", "surrogateescape"))
+        elif isinstance(item, (list, tuple)):
+            out.append(bytes(item).decode("utf-8", "surrogateescape"))
+        else:
+            out.append(str(item))
+    return out
+
+
+def run_gguf_to_hf(spec: dict) -> dict:
+    """Convert an F16 GGUF (dequantized by llama-quantize) into a trainable HF safetensors dir."""
+    import sys as _sys
+
+    _sys.path.insert(0, spec["gguf_py_dir"])
+    import gguf  # noqa: PLC0415  (vendored in the llama.cpp clone)
+    import numpy as np
+    import torch
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    reader = gguf.GGUFReader(spec["gguf_path"])
+
+    def field(key):
+        f = reader.get_field(key)
+        if f is None:
+            return None
+        try:
+            value = f.contents()
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(value, list) and len(value) == 1 and not isinstance(value[0], (list, bytes)):
+            return value[0]
+        return value
+
+    arch = str(field("general.architecture") or "")
+    tokens_raw = field("tokenizer.ggml.tokens") or []
+    tokens = _as_str_list(tokens_raw)
+    merges_raw = field("tokenizer.ggml.merges") or []
+    merges = _as_str_list(merges_raw)
+    if not tokens:
+        raise RuntimeError("GGUF has no tokenizer tokens to rebuild")
+    if not merges:
+        raise RuntimeError("Only BPE (gpt2-style) GGUF tokenizers can be rebuilt; this GGUF uses a "
+                           "SentencePiece tokenizer. Use the safetensors twin or llama.cpp native training.")
+    meta = {k: field(k) for k in reader.fields.keys()}
+    config = build_config_dict(meta, arch, len(tokens))
+
+    out_dir = Path(spec["output_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Stream tensors into ~4 GB safetensors shards so peak RAM stays bounded.
+    shard_bytes = 4 * 1024 ** 3
+    shard_state: dict = {}
+    shard_size = 0
+    shard_index = 0
+    weight_map: dict[str, str] = {}
+    total_size = 0
+
+    def flush():
+        nonlocal shard_state, shard_size, shard_index
+        if not shard_state:
+            return
+        shard_index += 1
+        # Temp names while sharding; renamed to model[.safetensors] once the count is known.
+        fname = f"shard-{shard_index:03d}.safetensors"
+        save_file(shard_state, str(out_dir / fname), metadata={"format": "pt"})
+        for key in shard_state:
+            weight_map[key] = fname
+        shard_state = {}
+        shard_size = 0
+
+    for tensor in reader.tensors:
+        hf_name = map_tensor_name(tensor.name)
+        arr = np.asarray(tensor.data)
+        expected = tuple(int(d) for d in tensor.shape)
+        if arr.size == int(np.prod(expected)):
+            arr = arr.reshape(expected)
+        weight = torch.from_numpy(np.array(arr, copy=False)).to(torch.bfloat16)
+        nbytes = weight.numel() * 2
+        if shard_state and shard_size + nbytes > shard_bytes:
+            flush()
+        shard_state[hf_name] = weight
+        shard_size += nbytes
+        total_size += nbytes
+    flush()
+    if shard_index == 1:
+        (out_dir / "shard-001.safetensors").rename(out_dir / "model.safetensors")
+        weight_map = {k: "model.safetensors" for k in weight_map}
+    else:
+        shards = sorted(p.name for p in out_dir.glob("shard-*.safetensors"))
+        for i, name in enumerate(shards, 1):
+            new = f"model-{i:05d}-of-{len(shards):05d}.safetensors"
+            (out_dir / name).rename(out_dir / new)
+            for k, v in list(weight_map.items()):
+                if v == name:
+                    weight_map[k] = new
+        (out_dir / "model.safetensors.index.json").write_text(json.dumps(
+            {"metadata": {"total_size": total_size}, "weight_map": weight_map}, indent=2))
+    (out_dir / "config.json").write_text(json.dumps(config, indent=2))
+    bos_id, eos_id = field("tokenizer.ggml.bos_token_id"), field("tokenizer.ggml.eos_token_id")
+    (out_dir / "generation_config.json").write_text(json.dumps(
+        {"bos_token_id": bos_id, "eos_token_id": eos_id, "pad_token_id": eos_id}, indent=2))
+
+    vocab = {tok: i for i, tok in enumerate(tokens)}
+    merge_pairs = [tuple(m.split(" ", 1)) for m in merges if " " in m]
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=merge_pairs, byte_fallback=False))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    hf_tok = PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        bos_token=tokens[int(bos_id)] if bos_id is not None and int(bos_id) < len(tokens) else None,
+        eos_token=tokens[int(eos_id)] if eos_id is not None and int(eos_id) < len(tokens) else None,
+        pad_token=tokens[int(eos_id)] if eos_id is not None and int(eos_id) < len(tokens) else None)
+    hf_tok.save_pretrained(str(out_dir))
+    emit({"event": "done", "output_dir": str(out_dir), "arch": arch, "tensors": len(weight_map)})
+    return {"output_dir": str(out_dir)}
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     spec = json.loads(Path(argv[0]).read_text())
     try:
         if spec.get("kind") == "quantize":
             run_quantize(spec)
+        elif spec.get("kind") == "prep_text":
+            run_prep_text(spec)
+        elif spec.get("kind") == "gguf_to_hf":
+            run_gguf_to_hf(spec)
         else:
             run_finetune(spec)
         return 0
