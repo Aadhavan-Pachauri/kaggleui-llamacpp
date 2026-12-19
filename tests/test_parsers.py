@@ -67,7 +67,8 @@ def test_diffusers_files_prefers_fp16_and_skips_root_checkpoints():
 
 
 def test_resolver():
-    assert resolve_hf("text", "a/b-GGUF", "gguf", [], 75).engine == "ollama"
+    assert resolve_hf("text", "a/b-GGUF", "gguf", [], 75).engine == "llama_cpp"
+    assert resolve_hf("text", "prism-ml/Ternary-Bonsai-27B-GGUF", "gguf", [], 75).engine == "llama_cpp_prism"
     assert resolve_hf("text", "a/b", "transformers", ["safetensors"], 75).engine == "vllm"
     assert resolve_hf("text", "a/b", "transformers", ["safetensors"], 60).engine == "transformers"
     assert resolve_hf("text", "a/b", "transformers", ["safetensors"], None, accelerator="tpu").engine == "vllm"
@@ -124,7 +125,7 @@ def test_attached_scan(tmp_path):
     wh.mkdir()
     (wh / "config.json").write_text('{"architectures": ["WhisperForConditionalGeneration"], "model_type": "whisper"}')
     found = {f["modality"]: f for f in scan(tmp_path)}
-    assert found["text"]["engine"] == "ollama" and found["text"]["size"] == 10
+    assert found["text"]["engine"] == "llama_cpp" and found["text"]["size"] == 10
     assert found["image"]["engine"] == "diffusers" and found["image"]["size"] == 20
     assert found["stt"]["engine"] == "transformers_asr"
 

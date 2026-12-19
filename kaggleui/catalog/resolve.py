@@ -92,7 +92,13 @@ def resolve_hf(modality: str, repo_id: str, library: str | None, tags: list[str]
 
     if modality == "text":
         if lib == "gguf" or "gguf" in tagset:
-            return Resolution("ollama")
+            from .hf import is_prism_quant
+
+            prism = is_prism_quant(repo_id) or any(is_prism_quant(t) for t in tagset) \
+                or "bonsai" in rid or "prism" in rid
+            if prism:
+                return Resolution("llama_cpp_prism", note="Ternary/1-bit GGUF: runs on the PrismML llama.cpp fork")
+            return Resolution("llama_cpp", note="GGUF checkpoint: runs on llama.cpp (Ollama also available)")
         if lib in ("mlx", "onnx", "openvino", "coreml") or "mlx" in tagset:
             return Resolution(None, note=f"{lib or 'This'} format isn't supported on Kaggle GPUs")
         if lib in ("transformers", "") and ("safetensors" in tagset or lib == "transformers"):

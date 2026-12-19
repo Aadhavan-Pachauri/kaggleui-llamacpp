@@ -200,6 +200,18 @@ def assess(c: Candidate, hw: HardwareProfile) -> Fit:
         f.score = score(c, f)
         return f
 
+    def ctx_suggest(capacity: int | None) -> dict:
+        """Largest context (rounded down to 512) whose KV cache fits next to the weights."""
+        if c.modality != "text" or c.min_vram or not need or not capacity or c.ctx <= 1024:
+            return {}
+        weights = w or 0
+        kv = need - weights - int(0.7 * GB)
+        room = capacity - weights - int(0.7 * GB)
+        if kv <= 0 or room <= 0:
+            return {}
+        new_ctx = max(512, int(c.ctx * room / kv) // 512 * 512)
+        return {"ctx": new_ctx} if new_ctx < c.ctx else {}
+
     if not c.engine:
         return done("worst", "none", ["No engine in KaggleUI can run this model yet"])
 
@@ -226,7 +238,7 @@ def assess(c: Candidate, hw: HardwareProfile) -> Fit:
         if need <= capacity:
             return done("tight", placement, [pct + " (near the limit)"] + spread, capacity)
         return done("worst", "none", [f"Needs ≈{human_bytes(need)} HBM; {human_bytes(capacity)} available on "
-                                      f"{hw.accelerator_label}"], capacity)
+                                      f"{hw.accelerator_label}"], capacity, ctx_suggest(capacity))
 
     if hw.accelerator != "gpu" or not hw.gpus:
         if c.engine in CPU_FRIENDLY and need is not None and need <= hw.ram_available * 0.8:
@@ -284,9 +296,9 @@ def assess(c: Candidate, hw: HardwareProfile) -> Fit:
                         + busy_note, cap)
     if len(hw.gpus) > 1 and not can_split:
         return done("worst", "none", [f"Needs ≈{human_bytes(need)} VRAM on one GPU; the largest has "
-                                      f"{human_bytes(single)} free"] + busy_note, single)
+                                      f"{human_bytes(single)} free"] + busy_note, single, ctx_suggest(single))
     return done("worst", "none", [f"Needs ≈{human_bytes(need)} VRAM; {human_bytes(total)} available"]
-                + busy_note, total)
+                + busy_note, total, ctx_suggest(total))
 
 
 def is_obscure(c: Candidate) -> bool:

@@ -182,3 +182,23 @@ def test_kv_cache_factor_reads_k_and_v_overrides():
     assert kv_cache_factor(None) == 1.0
     assert kv_cache_factor({"kv_cache_type": "q8_0"}) == 0.53
     assert kv_cache_factor({"kv_cache_type": "q8_0", "kv_cache_type_v": "q4_0"}) == (0.53 + 0.28) / 2
+
+
+def test_too_big_text_model_suggests_smaller_context(hw):
+    # Weights fit the TPU slice's HBM, but a 1M-token KV cache does not.
+    f = assess(text(17.7, 27, engine="vllm", ctx=1_000_000), hw("tpu"))
+    assert f.verdict == "worst"
+    assert 512 <= f.suggest.get("ctx", 0) < 1_000_000
+
+    fits = assess(text(5.2, 8, engine="vllm", ctx=8192), hw("t4x2"))
+    assert fits.verdict == "good"
+    assert "ctx" not in fits.suggest
+
+
+def test_is_prism_quant():
+    from kaggleui.catalog.hf import is_prism_quant
+
+    assert is_prism_quant("Ternary-Bonsai-2.5-27B-PTQ1_0")
+    assert is_prism_quant("model-PQ2_0.gguf")
+    assert not is_prism_quant("Q4_K_M")
+    assert not is_prism_quant(None)

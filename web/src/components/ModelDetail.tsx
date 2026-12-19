@@ -369,14 +369,26 @@ export function ModelDetail({
     if (pool?.tpu) return ["vllm", "transformers"];
     if (item.engine === "ollama") {
       // Ollama tags stay on Ollama; GGUF repos (HF or attached) can also run on llama.cpp.
-      return item.source === "ollama" ? ["ollama"] : ["ollama", "llama_cpp", "llama_cpp_prism"];
+      return item.source === "ollama" ? ["ollama"] : ["llama_cpp", "llama_cpp_prism", "ollama"];
     }
-    if (item.source === "hf" || item.source === "attached")
-      return ["vllm", "sglang", "llama_cpp", "llama_cpp_prism", "transformers"];
+    if (item.source === "hf" || item.source === "attached") {
+      const gguf = !!item.engine?.startsWith("llama_cpp");
+      return gguf
+        ? ["llama_cpp", "llama_cpp_prism", "ollama", "vllm", "sglang", "transformers"]
+        : ["vllm", "sglang", "llama_cpp", "llama_cpp_prism", "transformers"];
+    }
     return item.engine ? [item.engine] : [];
   }, [item, pool?.tpu]);
 
   const picked = item.variants.find((v) => v.id === variant);
+
+  // The quant picks the runtime: ternary/PQ quants only run correctly on the PrismML fork.
+  const pickVariant = (v: Variant) => {
+    setVariant(v.id);
+    const prism = /(?:^|[-_\s])(PTQ|PQ)[12]_0(?:[-_\s]|$)/i.test(`${v.id} ${v.label}`);
+    if (prism && engines.includes("llama_cpp_prism")) setEngine("llama_cpp_prism");
+    else if (!prism && (engine ?? item.engine) === "llama_cpp_prism" && engines.includes("llama_cpp")) setEngine("llama_cpp");
+  };
   // Re-check size and fit whenever a setting that changes them does (variant, engine, context, memory mode).
   const current = JSON.stringify({
     variant: variant ?? item.variant,
@@ -496,7 +508,7 @@ export function ModelDetail({
             <div className="readout mb-2">{item.source === "ollama" ? "Size / tag" : "Quantization"}</div>
             <div className="max-h-[300px] space-y-1.5 overflow-y-auto pr-1 scroll-thin">
               {item.variants.map((v) => (
-                <VariantRow key={v.id} v={v} active={v.id === (variant ?? item.variant)} onPick={() => setVariant(v.id)} />
+                <VariantRow key={v.id} v={v} active={v.id === (variant ?? item.variant)} onPick={() => pickVariant(v)} />
               ))}
             </div>
             {picked?.context && <div className="mt-2 font-mono text-[11px] text-fg-3">context window {picked.context}</div>}

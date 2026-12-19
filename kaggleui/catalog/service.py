@@ -296,7 +296,7 @@ class CatalogService:
         st = raw.get("safetensors") or {}
         gg = raw.get("gguf") or {}
         params = gg.get("total") or st.get("total")
-        is_gguf = res.engine == "ollama"
+        is_gguf = res.engine in ("ollama", "llama_cpp", "llama_cpp_prism")
         size = None
         if not is_gguf and modality == "text":
             size = weights_from_safetensors(st.get("parameters"))
@@ -666,9 +666,11 @@ class CatalogService:
 
     def _apply_fit(self, it: dict, hw: HardwareProfile) -> Fit:
         # GGUF repos on HF: choose the best quant for this machine.
-        if it["source"] == "hf" and it.get("engine") == "ollama" and it.get("params"):
+        if it["source"] == "hf" and it.get("engine") in ("ollama", "llama_cpp", "llama_cpp_prism") and it.get("params"):
             quant, f = pick_quant(float(it["params"]), None, self._candidate(it), hw)
             it["variant"] = quant
+            if hf.is_prism_quant(quant):
+                it["engine"] = "llama_cpp_prism"
             it["size"] = gguf_size(float(it["params"]), quant)
             it["spec"] = self._spec(it, f)
             return f
@@ -739,6 +741,10 @@ class CatalogService:
             it["context_length"] = picked.get("context_length") or it.get("context_length")
         if engine:
             it["engine"] = engine
+        elif picked and hf.is_prism_quant(picked["id"]):
+            it["engine"] = "llama_cpp_prism"
+        elif picked and it.get("engine") == "llama_cpp_prism" and not hf.is_prism_quant(picked["id"]):
+            it["engine"] = "llama_cpp"
         if options.get("weights") == "original" and it.get("bf16_saved"):
             # Only the download grows: the runner still loads 16-bit weights, so VRAM and RAM stay put.
             it["size"] = (it.get("size") or 0) + it["bf16_saved"]
@@ -844,7 +850,7 @@ class CatalogService:
         it = curated or (self._world_item(entry, hw, info) if entry else self._from_hf(info, modality, hw, 0))
         sib = info.get("siblings") or []
         it["card"] = (info.get("cardData") or {}).get("license")
-        if it.get("engine") == "ollama":
+        if it.get("engine") in ("ollama", "llama_cpp", "llama_cpp_prism"):
             variants = []
             for g in hf.gguf_variants(sib):
                 p = it.get("params") or g["size"] / 0.62
@@ -857,6 +863,11 @@ class CatalogService:
             pick = max(ok, key=lambda v: v["size"]) if ok else (variants[0] if variants else None)
             if pick:
                 it["variant"], it["size"] = pick["id"], pick["size"]
+                # The quant decides the runtime: ternary/PQ quants only run correctly on the PrismML fork.
+                if hf.is_prism_quant(pick["id"]):
+                    it["engine"] = "llama_cpp_prism"
+                elif it.get("engine") == "llama_cpp_prism":
+                    it["engine"] = "llama_cpp"
         elif it.pop("_single_file", False) or (it.get("engine") in DIFFUSERS_ENGINES and not hf.is_pipeline(sib)):
             twin = await self._cached(f"hf-twin:{repo}", 86400, lambda: hf.diffusers_twin(self.client, repo))
             if twin and twin["id"].lower() != repo.lower():
@@ -883,7 +894,7 @@ class CatalogService:
         if modality == "text":
             base = (info.get("cardData") or {}).get("base_model")
             base = base[0] if isinstance(base, list) and base else base
-            gguf = it.get("engine") == "ollama" or any(n["rfilename"].endswith(".gguf") for n in sib)
+            gguf = it.get("engine") in ("ollama", "llama_cpp", "llama_cpp_prism") or any(n["rfilename"].endswith(".gguf") for n in sib)
             has_st = any(n["rfilename"].endswith(".safetensors") for n in sib)
             it["abliterate_source"] = base if (gguf or not has_st) and isinstance(base, str) else (repo if has_st else None)
         if modality == "text" or it.get("engine") in ("transformers_tts", "transformers_audio", "transformers_asr"):

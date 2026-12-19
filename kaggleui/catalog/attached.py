@@ -58,8 +58,11 @@ def scan(root: Path = Path("/kaggle/input"), max_depth: int = 7) -> list[dict]:
             firsts = [p for p in ggufs if not SHARD_RE.search(p.name) or "-00001-of-" in p.name]
             for p in firsts:
                 shards = [q for q in ggufs if SHARD_RE.sub("", q.name) == SHARD_RE.sub("", p.name)] or [p]
+                from .hf import is_prism_quant
+
+                engine = "llama_cpp_prism" if is_prism_quant(p.name) else "llama_cpp"
                 found.append({"path": str(p), "name": f"{label} / {p.name}", "modality": "text",
-                              "engine": "ollama", "size": _size(shards)})
+                              "engine": engine, "size": _size(shards)})
             dirnames[:] = []
             continue
 

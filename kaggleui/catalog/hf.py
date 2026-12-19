@@ -20,10 +20,16 @@ SORTS = {"trending": "trendingScore", "downloads": "downloads", "likes": "likes"
 
 GGUF_QUANT_RE = re.compile(
     r"(?:^|[-_.])((?:I?Q\d(?:_[0-9A-Z]+)*)|MXFP4(?:_MOE)?|F16|BF16|F32)(?=[-_.]|$)", re.I)
+PRISM_QUANT_RE = re.compile(r"(?:^|[-_.])(?:PTQ|PQ)[12]_0(?:[-_.]|$)|hadamard", re.I)
 SHARD_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.I)
 
 WEIGHT_EXTS = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack", ".h5", ".onnx", ".gguf")
 AUX_EXTS = (".json", ".txt", ".model", ".tiktoken", ".py", ".jinja", ".vocab")
+
+
+def is_prism_quant(name: str | None) -> bool:
+    """True for PrismML ternary/1-bit GGUF quants (PQ2_0, PTQ1_0, Hadamard) that need the fork."""
+    return bool(name) and bool(PRISM_QUANT_RE.search(name))
 
 
 def _headers() -> dict[str, str]:
