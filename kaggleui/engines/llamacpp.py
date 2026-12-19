@@ -143,6 +143,15 @@ async def _install_upstream(ctx: EngineContext, client: httpx.AsyncClient) -> st
     return exe
 
 
+def _cuda_stub_dirs() -> list[str]:
+    """Dirs that hold libcuda.so (driver stub), which CMake needs for CUDA::cuda_driver."""
+    cuda = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda"
+    candidates = [f"{cuda}/lib64/stubs", f"{cuda}/targets/x86_64-linux/lib/stubs",
+                  f"{cuda}/targets/aarch64-linux/lib/stubs", "/usr/local/cuda/lib64/stubs",
+                  "/usr/local/nvidia/lib64"]
+    return [d for d in candidates if Path(d, "libcuda.so").exists() or Path(d, "libcuda.so.1").exists()]
+
+
 async def _build_from_source(ctx: EngineContext, repo: str, label: str) -> str:
     src = ctx.paths.src / repo.split("/")[1]
     if not (src / "CMakeLists.txt").exists():
@@ -169,7 +178,15 @@ async def _build_from_source(ctx: EngineContext, repo: str, label: str) -> str:
             cfg += [f"-DCMAKE_CUDA_ARCHITECTURES={arch}"]
         if ccache:
             cfg += [f"-DCMAKE_CUDA_COMPILER_LAUNCHER={ccache}"]
+        stubs = _cuda_stub_dirs()
+        if stubs:
+            existing = os.environ.get("CMAKE_LIBRARY_PATH", "")
+            cfg += [f"-DCMAKE_LIBRARY_PATH={';'.join([*stubs, *([existing] if existing else [])])}"]
     rc = await run_cmd(cfg, cwd=src, on_line=ctx.log)
+    if rc != 0 and ctx.gpus:
+        # CUDA 13 + Kaggle: CMake may still miss CUDA::cuda_driver. VMM is optional, so retry without it.
+        ctx.log("Retrying CMake with GGML_CUDA_NO_VMM=ON (CUDA driver stub not found)")
+        rc = await run_cmd([*cfg, "-DGGML_CUDA_NO_VMM=ON"], cwd=src, on_line=ctx.log)
     if rc != 0:
         raise DeployError(f"Configuring {label} failed: see the deployment log")
     rc = await run_cmd(["cmake", "--build", "build", "--config", "Release", "--target", "llama-server",
