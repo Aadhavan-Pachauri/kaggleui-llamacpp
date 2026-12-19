@@ -19,6 +19,8 @@ import { AccessLogin, AdminLogin } from "./pages/Login";
 const Models = lazy(() => import("./pages/Models"));
 const Deployments = lazy(() => import("./pages/Deployments"));
 const Studio = lazy(() => import("./pages/Studio"));
+const Train = lazy(() => import("./pages/Train"));
+const ApiDocs = lazy(() => import("./pages/ApiDocs"));
 const Access = lazy(() => import("./pages/Access"));
 const System = lazy(() => import("./pages/System"));
 
@@ -58,6 +60,8 @@ function AdminApp() {
           <Route path="/deployments" element={<Deployments />} />
           <Route path="/studio" element={<Studio admin />} />
           <Route path="/studio/:id" element={<Studio admin />} />
+          <Route path="/train" element={<Train />} />
+          <Route path="/api-docs" element={<ApiDocs />} />
           <Route path="/access" element={<Access />} />
           <Route path="/system" element={<System />} />
           <Route path="/login" element={<Navigate to="/studio" replace />} />

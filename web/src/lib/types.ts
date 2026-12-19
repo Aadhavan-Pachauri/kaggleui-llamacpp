@@ -101,6 +101,55 @@ export interface Deployment {
   interface: { kind?: string; status?: string; url?: string | null; error?: string | null; share_url?: string; message?: string };
 }
 
+export interface TrainJob {
+  id: string;
+  kind: "finetune" | "quantize";
+  status: "queued" | "running" | "done" | "failed" | "stopped";
+  label: string;
+  method?: string;
+  backend?: string;
+  base_model?: string;
+  dataset?: string;
+  source?: string;
+  target_quant?: string;
+  engine?: string;
+  output_format?: string;
+  quant?: string | null;
+  step: number | null;
+  total_steps: number | null;
+  loss: number | null;
+  rows: number | null;
+  phase: string | null;
+  message: string | null;
+  progress: number;
+  eta_seconds: number | null;
+  output: string | null;
+  output_gguf: string | null;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+export interface TrainEstimate {
+  params_b: number;
+  rows: number;
+  epochs: number;
+  method: string;
+  tokens_per_example: number;
+  total_tokens: number;
+  steps: number;
+  est_seconds: number;
+  est_minutes: number;
+  est_hours: number;
+  est_vram_gb: number;
+  gpu_tflops: number;
+  gpus: number;
+  rows_source: string;
+  free_vram_gb: number;
+  fits: boolean;
+  assumptions: string;
+}
+
 export interface Overview {
   version: string;
   mock: boolean;

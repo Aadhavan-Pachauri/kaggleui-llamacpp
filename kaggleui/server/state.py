@@ -12,6 +12,7 @@ from ..deploy.manager import DeploymentManager
 from ..interfaces.manager import InterfaceManager
 from ..schemas import Preset, Settings
 from ..system.probe import Probe
+from ..train.manager import TrainManager
 from ..tunnels.manager import TunnelManager
 from .auth import Auth
 from .events import EventBus
@@ -42,6 +43,7 @@ class AppState:
     imports: ModelImports = field(init=False)
     tunnels: TunnelManager = field(init=False)
     manager: DeploymentManager = field(init=False)
+    train: TrainManager = field(init=False)
     interfaces: InterfaceManager = field(init=False)
     updates: Updates = field(init=False)
 
@@ -53,6 +55,7 @@ class AppState:
         self.catalog = CatalogService(self.probe.snapshot, imports_root=self.imports.root)
         self.tunnels = TunnelManager(self.paths, on_change=lambda t: self.bus.publish("tunnel", t.info()))
         self.manager = DeploymentManager(self)
+        self.train = TrainManager(self)
         self.interfaces = InterfaceManager(self)
         self.updates = Updates(self)
 

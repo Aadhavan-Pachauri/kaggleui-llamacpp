@@ -53,6 +53,7 @@ def create_app(state: AppState) -> FastAPI:
             await asyncio.gather(*tasks, return_exceptions=True)
             await state.imports.close()
             await state.manager.shutdown()
+            await state.train.close()
             from ..engines.ollama import OllamaServer
 
             await OllamaServer.get().stop()  # only stops an Ollama we started ourselves
@@ -446,6 +447,80 @@ def create_app(state: AppState) -> FastAPI:
         if not dep:
             raise HTTPException(404, "No such deployment")
         return await dep.backend.props() if dep.backend else {}
+
+    # -- training & quantization -------------------------------------------------------------
+
+    @app.get("/_kui/api/train/datasets/search")
+    async def train_dataset_search(request: Request, q: str = ""):
+        require_admin(request)
+        from ..train.estimate import search_datasets
+
+        return {"datasets": await search_datasets(q)}
+
+    @app.get("/_kui/api/train")
+    async def list_train_jobs(request: Request):
+        require_admin(request)
+        return state.train.list()
+
+    @app.post("/_kui/api/train/estimate")
+    async def train_estimate(request: Request, body: dict = Body(...)):
+        require_admin(request)
+        from ..train.estimate import estimate_training, fetch_dataset_rows, fetch_model_params_b
+
+        base = str(body.get("base_model") or "")
+        params_b = body.get("params_b") or (await fetch_model_params_b(base) if base else None)
+        if not params_b:
+            raise HTTPException(400, "Couldn't determine the model size. Pass params_b (billions).")
+        dataset_id = str(body.get("dataset_id") or "")
+        rows = body.get("rows")
+        rows_source = "given"
+        if not rows and dataset_id:
+            rows = await fetch_dataset_rows(dataset_id, str(body.get("split") or "train"))
+            rows_source = "huggingface" if rows else "unknown"
+        if not rows:
+            raise HTTPException(400, "Couldn't determine the dataset size. Pass rows (number of examples).")
+        snap = state.probe.snapshot()
+        gpu = snap.gpus[0] if snap.gpus else None
+        free_gb = (sum(g.vram_free for g in snap.gpus) / 1e9) if snap.gpus else 0
+        result = estimate_training(
+            params_b=float(params_b), rows=int(rows), epochs=float(body.get("epochs") or 1),
+            seq_len=int(body.get("seq_len") or 2048), avg_tokens=body.get("avg_tokens"),
+            method=str(body.get("method") or "lora"),
+            gpus=max(1, len(snap.gpus)), gpu_name=(gpu.name if gpu else snap.accelerator_label),
+            batch_size=int(body.get("batch_size") or 1), grad_accum=int(body.get("grad_accum") or 1))
+        result.update({"rows_source": rows_source, "free_vram_gb": round(free_gb, 1),
+                       "fits": bool(free_gb and result["est_vram_gb"] <= free_gb)})
+        return result
+
+    @app.post("/_kui/api/train/finetune")
+    async def create_finetune(request: Request, body: dict = Body(...)):
+        require_admin(request)
+        try:
+            return await state.train.create_finetune(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/_kui/api/train/quantize")
+    async def create_quantize(request: Request, body: dict = Body(...)):
+        require_admin(request)
+        try:
+            return await state.train.create_quantize(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/_kui/api/train/{job_id}/stop")
+    async def stop_train_job(request: Request, job_id: str):
+        require_admin(request)
+        if not await state.train.stop(job_id):
+            raise HTTPException(404, "No such training job")
+        return {"ok": True}
+
+    @app.get("/_kui/api/train/{job_id}/logs")
+    async def train_job_logs(request: Request, job_id: str):
+        require_admin(request)
+        if job_id not in state.train.jobs:
+            raise HTTPException(404, "No such training job")
+        return {"lines": state.train.logs(job_id)}
 
     @app.get("/_kui/api/tunnels")
     async def tunnels(request: Request):

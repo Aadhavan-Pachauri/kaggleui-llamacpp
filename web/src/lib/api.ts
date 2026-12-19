@@ -12,6 +12,8 @@ import type {
   Session,
   Settings,
   StudioModel,
+  TrainEstimate,
+  TrainJob,
   UpdateStatus,
 } from "./types";
 
@@ -126,6 +128,18 @@ export const api = {
     request<SecretDetails>(`/_kui/api/secrets/${name}`, { method: "PUT", body: json({ value }) }),
   clearSecret: (name: string) => request<SecretDetails>(`/_kui/api/secrets/${name}`, { method: "DELETE" }),
   reloadSecrets: () => request<SecretDetails>("/_kui/api/secrets/reload", { method: "POST" }),
+  trainJobs: () => request<TrainJob[]>("/_kui/api/train"),
+  trainEstimate: (body: Record<string, unknown>) =>
+    request<TrainEstimate>("/_kui/api/train/estimate", { method: "POST", body: json(body) }),
+  trainFinetune: (body: Record<string, unknown>) =>
+    request<TrainJob>("/_kui/api/train/finetune", { method: "POST", body: json(body) }),
+  trainQuantize: (body: Record<string, unknown>) =>
+    request<TrainJob>("/_kui/api/train/quantize", { method: "POST", body: json(body) }),
+  trainStop: (id: string) => request(`/_kui/api/train/${id}/stop`, { method: "POST" }),
+  trainLogs: (id: string) => request<{ lines: string[] }>(`/_kui/api/train/${id}/logs`),
+  trainDatasetSearch: (q: string) =>
+    request<{ datasets: { id: string; downloads: number; likes: number }[] }>(
+      `/_kui/api/train/datasets/search?q=${encodeURIComponent(q)}`),
 };
 
 /** Calls to the public gateway from the Studio (cookie auth + studio header). */

@@ -39,6 +39,7 @@ PRISM_REPO = "prismml-eng/llama.cpp"
 KV_CACHE_TYPES = ("f16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1")
 
 _binaries: dict[str, str] = {}
+_quantize_binaries: dict[str, str] = {}
 
 
 def flavor_of(engine: str) -> str:
@@ -89,6 +90,14 @@ def _extract(archive: Path, dest: Path) -> None:
             z.extractall(dest)
     else:
         raise DeployError(f"Unsupported archive {archive.name}")
+
+
+def _find_in(root: Path, names: tuple[str, ...]) -> str | None:
+    for name in names:
+        for p in sorted(root.rglob(name + "*")):
+            if p.is_file() and os.access(p, os.X_OK) and not p.name.endswith((".dll", ".exe")):
+                return str(p)
+    return None
 
 
 def _find_server(root: Path) -> str | None:
@@ -152,14 +161,15 @@ def _cuda_stub_dirs() -> list[str]:
     return [d for d in candidates if Path(d, "libcuda.so").exists() or Path(d, "libcuda.so.1").exists()]
 
 
-async def _build_from_source(ctx: EngineContext, repo: str, label: str) -> str:
+async def _build_from_source(ctx: EngineContext, repo: str, label: str,
+                             targets: tuple[str, ...] = ("llama-server",)) -> str:
     src = ctx.paths.src / repo.split("/")[1]
     if not (src / "CMakeLists.txt").exists():
         ctx.progress("installing", None, f"Fetching {label} source")
         rc = await run_cmd(["git", "clone", "--depth", "1", f"https://github.com/{repo}.git", str(src)], on_line=ctx.log)
         if rc != 0:
             raise DeployError(f"Couldn't clone {repo}. Is Internet enabled?")
-    exe = _find_server(src / "build")
+    exe = _find_in(src / "build", targets)
     if exe:
         return exe
     ctx.progress("installing", None, f"Building {label} (this takes a while)")
@@ -189,13 +199,13 @@ async def _build_from_source(ctx: EngineContext, repo: str, label: str) -> str:
         rc = await run_cmd([*cfg, "-DGGML_CUDA_NO_VMM=ON"], cwd=src, on_line=ctx.log)
     if rc != 0:
         raise DeployError(f"Configuring {label} failed: see the deployment log")
-    rc = await run_cmd(["cmake", "--build", "build", "--config", "Release", "--target", "llama-server",
-                        "--parallel", str(cpu)], cwd=src, on_line=ctx.log)
+    rc = await run_cmd(["cmake", "--build", "build", "--config", "Release", *sum(
+        [["--target", t] for t in targets], []), "--parallel", str(cpu)], cwd=src, on_line=ctx.log)
     if rc != 0:
         raise DeployError(f"Building {label} failed: see the deployment log")
-    exe = _find_server(src / "build")
+    exe = _find_in(src / "build", targets)
     if not exe:
-        raise DeployError(f"{label} built but llama-server wasn't found")
+        raise DeployError(f"{label} built but {targets[0]} wasn't found")
     return exe
 
 
@@ -212,6 +222,39 @@ async def server_binary(ctx: EngineContext, engine: str) -> str:
                 exe = await _install_upstream(ctx, client)
     _binaries[flavor] = exe
     return exe
+
+
+async def quantize_binary(ctx: EngineContext, engine: str) -> str:
+    """The ``llama-quantize`` binary for a flavour (upstream download or PrismML build)."""
+    flavor = flavor_of(engine)
+    if exe := _quantize_binaries.get(flavor):
+        return exe
+    env = "KAGGLEUI_PRISM_LLAMACPP_QUANTIZE" if flavor == "prism" else "KAGGLEUI_LLAMACPP_QUANTIZE"
+    override = os.environ.get(env)
+    exe = override if override and Path(override).exists() else which("llama-quantize", [ctx.paths.bin])
+    if not exe and flavor == "upstream":
+        server = await server_binary(ctx, engine)
+        sibling = Path(server).parent / "llama-quantize"
+        exe = str(sibling) if sibling.exists() else None
+    if not exe:
+        if flavor == "prism":
+            exe = await _build_from_source(ctx, PRISM_REPO, "PrismML llama.cpp", targets=("llama-quantize",))
+        else:
+            server = await server_binary(ctx, engine)
+            exe = _find_in(Path(server).parent, ("llama-quantize",))
+            if not exe:
+                raise DeployError("llama-quantize wasn't found next to llama-server. Set KAGGLEUI_LLAMACPP_QUANTIZE.")
+    _quantize_binaries[flavor] = exe
+    return exe
+
+
+def convert_script(ctx: EngineContext) -> str | None:
+    """Path to llama.cpp's ``convert_hf_to_gguf.py`` in an existing source clone, if any."""
+    for name in ("llama.cpp", "llama.cpp-upstream"):
+        script = ctx.paths.src / name / "convert_hf_to_gguf.py"
+        if script.exists():
+            return str(script)
+    return None
 
 
 # -- model files -----------------------------------------------------------------------------
