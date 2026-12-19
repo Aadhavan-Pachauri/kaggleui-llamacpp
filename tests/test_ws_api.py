@@ -140,3 +140,10 @@ def test_models_advertise_tools_and_vision(client, state):
     assert entry["tools"] is True and entry["supports_tools"] is True
     assert entry["vision"] is False
     assert "tools" in entry["capabilities"]
+
+
+def test_root_health_is_json_without_auth(client, state):
+    r = client.get("/health")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["ok"] is True and isinstance(data["models"], list)

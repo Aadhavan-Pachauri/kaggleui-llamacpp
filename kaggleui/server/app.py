@@ -101,6 +101,12 @@ def create_app(state: AppState) -> FastAPI:
         if not state.auth.has_access(request, state.settings):
             raise HTTPException(401, "Password required")
 
+    @app.get("/health")
+    async def root_health():
+        """Unauthenticated liveness probe for external clients (OpenAI-style base checks)."""
+        return {"ok": True, "version": __version__,
+                "models": [d.served_name for d in state.manager.ready()]}
+
     @app.get("/_kui/api/session")
     async def session(request: Request):
         return {"admin": state.auth.is_admin(request), "access": state.auth.has_access(request, state.settings),

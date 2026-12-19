@@ -51,19 +51,48 @@ const WS_ENDPOINTS: [string, string][] = [
 export default function ApiDocs() {
   const { overview } = useLive();
   const [copied, setCopied] = useState("");
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
   const base = overview?.main_url ?? location.origin;
   const wsBase = base.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
+  const apiSettings = overview?.settings.api;
+  const apiOff = !!apiSettings && (!apiSettings.enabled || !apiSettings.openai);
+  const keyRequired = apiSettings ? apiSettings.require_key && !apiOff : true;
   const key = overview?.credentials.api_key ?? "<api-key>";
+  const shownKey = keyRequired ? key : "not-required";
   const firstModel = overview?.deployments.find((d) => d.status === "ready")?.name ?? "<model-name>";
+  const mainTunnel = overview?.tunnels.find((t) => t.name === "main");
+  const tunnelDown = !!mainTunnel && mainTunnel.provider !== "none" && mainTunnel.status !== "up";
+
+  async function testConnection() {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await fetch(`${base}/v1/models`, {
+        headers: keyRequired ? { Authorization: `Bearer ${key}` } : {},
+        signal: AbortSignal.timeout(10_000),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setTestResult(`Reached the server but it answered HTTP ${res.status}${body?.error?.message ? `: ${body.error.message}` : ""}.`);
+      } else {
+        const names = (body?.data ?? []).map((m: { id: string }) => m.id);
+        setTestResult(`Reachable — ${names.length} model(s)${names.length ? `: ${names.join(", ")}` : ""}. Use one of these exact names as the model in your app.`);
+      }
+    } catch (e) {
+      setTestResult(`Not reachable from this browser: ${e instanceof Error ? e.message : "network error"}. If the tunnel banner above is shown, the public link is down — restart it from the notebook.`);
+    } finally {
+      setTesting(false);
+    }
+  }
 
   const curlChat = `curl ${base}/v1/chat/completions \\
-  -H "Authorization: Bearer ${key}" \\
-  -H "Content-Type: application/json" \\
+${keyRequired ? `  -H "Authorization: Bearer ${key}" \\\n` : ""}  -H "Content-Type: application/json" \\
   -d '{"model": "${firstModel}", "messages": [{"role": "user", "content": "Hello!"}]}'`;
 
   const pythonChat = `from openai import OpenAI
 
-client = OpenAI(base_url="${base}/v1", api_key="${key}")
+client = OpenAI(base_url="${base}/v1", api_key="${shownKey}")
 resp = client.chat.completions.create(
     model="${firstModel}",
     messages=[{"role": "user", "content": "Hello!"}],
@@ -74,8 +103,8 @@ print(resp.choices[0].message.content)`;
 
 async def main():
     async with websockets.connect(
-        "${wsBase}/v1/chat/completions",
-        additional_headers={"Authorization": "Bearer ${key}"},
+        "${wsBase}/v1/chat/completions",${keyRequired ? `
+        additional_headers={"Authorization": "Bearer ${key}"},` : ""}
     ) as ws:
         await ws.send(json.dumps({
             "model": "${firstModel}",
@@ -90,7 +119,7 @@ async def main():
 
 asyncio.run(main())`;
 
-  const jsWs = `const ws = new WebSocket("${wsBase}/v1/chat/completions?api_key=${key}");
+  const jsWs = `const ws = new WebSocket("${wsBase}/v1/chat/completions${keyRequired ? `?api_key=${key}` : ""}");
 ws.onopen = () => ws.send(JSON.stringify({
   model: "${firstModel}",
   messages: [{ role: "user", content: "Hello!" }],
@@ -115,6 +144,25 @@ ws.onmessage = (ev) => {
         </p>
       </div>
 
+      {(apiOff || tunnelDown) && (
+        <div className="space-y-2">
+          {apiOff && (
+            <p className="rounded-xl border border-tight/40 bg-tight-soft px-4 py-3 text-[13px] text-tight">
+              The OpenAI API is currently <b>off</b> in Access &amp; API settings — clients will get HTTP 403.
+              Turn on the API master switch and the OpenAI surface there.
+            </p>
+          )}
+          {tunnelDown && (
+            <p className="rounded-xl border border-tight/40 bg-tight-soft px-4 py-3 text-[13px] text-tight">
+              The public tunnel is <b>{mainTunnel?.status}</b>, so apps outside this network cannot reach{" "}
+              <code className="font-mono">{base}</code> right now. In the notebook run{" "}
+              <code className="font-mono">kaggleui.restart_tunnel()</code> (a quick tunnel gets a new URL), or check{" "}
+              <code className="font-mono">logs/tunnel-main.log</code>.
+            </p>
+          )}
+        </div>
+      )}
+
       <section className="grid gap-3 sm:grid-cols-3">
         <div className="rounded-xl border border-line bg-bg-2 p-4">
           <div className="readout">Base URL</div>
@@ -125,10 +173,16 @@ ws.onmessage = (ev) => {
         </div>
         <div className="rounded-xl border border-line bg-bg-2 p-4">
           <div className="readout">API key</div>
-          <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[12.5px]">
-            <span className="truncate">{key}</span>
-            <CopyButton text={key} id="key" copied={copied} setCopied={setCopied} />
-          </div>
+          {keyRequired ? (
+            <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[12.5px]">
+              <span className="truncate">{key}</span>
+              <CopyButton text={key} id="key" copied={copied} setCopied={setCopied} />
+            </div>
+          ) : (
+            <p className="mt-1 text-[12.5px] text-fg-2">
+              {apiOff ? "API is off (see Access & API)." : "Not required — key checks are off in Access & API settings. Clients connect without a key."}
+            </p>
+          )}
         </div>
         <div className="rounded-xl border border-line bg-bg-2 p-4">
           <div className="readout">WebSocket base</div>
@@ -139,9 +193,21 @@ ws.onmessage = (ev) => {
         </div>
       </section>
       <p className="-mt-3 text-[12.5px] text-fg-3">
-        Auth: <code className="font-mono">Authorization: Bearer &lt;key&gt;</code> or <code className="font-mono">x-api-key</code> over HTTP;
-        WebSocket clients without headers can use <code className="font-mono">?api_key=&lt;key&gt;</code>. Surfaces can be toggled under Access &amp; API.
+        {keyRequired ? (
+          <>Auth: <code className="font-mono">Authorization: Bearer &lt;key&gt;</code> or <code className="font-mono">x-api-key</code> over HTTP;
+          WebSocket clients without headers can use <code className="font-mono">?api_key=&lt;key&gt;</code>. Surfaces can be toggled under Access &amp; API.</>
+        ) : (
+          <>No key needed right now: leave the key field blank in your app (key checks are off). Turn “Require API key” back on under Access &amp; API to require one again.</>
+        )}
       </p>
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" onClick={testConnection} disabled={testing}
+          className="inline-flex items-center gap-2 rounded-lg border border-line bg-bg-2 px-3 py-2 text-[12.5px] font-medium hover:border-line-2 disabled:opacity-50">
+          {testing ? "Testing…" : "Test connection"}
+        </button>
+        <span className="text-[12px] text-fg-3">Fetches <code className="font-mono">GET /v1/models</code> from this browser — the same check external apps do.</span>
+        {testResult && <span className="w-full text-[13px] text-fg-2">{testResult}</span>}
+      </div>
 
       <section>
         <h2 className="readout mb-3">HTTP endpoints</h2>
