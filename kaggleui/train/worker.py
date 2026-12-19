@@ -206,7 +206,9 @@ def run_finetune(spec: dict) -> dict:
         learning_rate=float(spec.get("lr") or 1e-4),
         lr_scheduler_type=spec.get("scheduler") or "cosine",
         warmup_ratio=float(spec.get("warmup_ratio") or 0.03),
-        logging_steps=5, save_strategy="no", report_to=[], disable_tqdm=True,
+        logging_steps=5, save_strategy="steps" if spec.get("save_checkpoints", True) else "no",
+        save_steps=int(spec.get("save_steps") or 50), save_total_limit=2,
+        report_to=[], disable_tqdm=True,
         bf16=bf16_ok, fp16=torch.cuda.is_available() and not bf16_ok,
         seed=int(spec.get("seed") or 42),
         gradient_checkpointing=bool(spec.get("gradient_checkpointing")) and method == "full",
@@ -217,7 +219,7 @@ def run_finetune(spec: dict) -> dict:
                       data_collator=lambda feats: _collate(feats, tokenizer.pad_token_id),
                       callbacks=[Progress()])
     emit({"event": "progress", "phase": "training", "message": f"Training {len(examples)} examples"})
-    trainer.train()
+    trainer.train(resume_from_checkpoint=spec.get("resume_checkpoint") or False)
 
     result: dict = {"rows": len(examples)}
     fmt = spec.get("output_format") or "adapter"

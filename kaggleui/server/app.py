@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import ValidationError
 
-from .. import __version__, notify, secretstore
+from .. import __version__, notify, secretstore, suspend
 from ..capabilities import profile
 from ..catalog.filters import CatalogFilters
 from ..catalog.resolve import ENGINE_LABELS, MODALITY_ENGINES
@@ -186,6 +186,7 @@ def create_app(state: AppState) -> FastAPI:
             "main_url": state.main_url(),
             "streaming_ok": bool(main and main.supports_sse),
             "deployments": state.manager.list(),
+            "suspended": suspend.peek(state.paths),
             "started_at": state.started_at,
         }
 
@@ -541,6 +542,22 @@ def create_app(state: AppState) -> FastAPI:
         asyncio.create_task(_open_main_tunnel(state))
         return {"ok": True}
 
+    @app.post("/_kui/api/suspend")
+    async def suspend_session(request: Request):
+        """Freeze a snapshot (settings, deployments, training jobs) into persistent storage + run.sh.
+
+        Nothing is stopped: the current session keeps running. The next launch (or run.sh)
+        restores everything from the snapshot.
+        """
+        require_admin(request)
+        return suspend.write_suspend(state)
+
+    @app.post("/_kui/api/suspend/resume")
+    async def resume_suspended(request: Request):
+        require_admin(request)
+        summary = await suspend.resume_suspended(state)
+        return summary or {"resumed": False}
+
     @app.get("/_kui/api/preset")
     async def preset(request: Request):
         require_admin(request)
@@ -778,6 +795,7 @@ async def _startup(state: AppState) -> None:
             _write_state(state, "tunnel_error")
             print("[kaggleui] The local HTTP server did not become ready; no public link was announced.", flush=True)
             return
+    suspend.apply_manifest_settings(state)  # restored settings (incl. tunnel provider) for this launch
     ready = await _open_main_tunnel(state)
 
     last_url = state.main_url()
@@ -801,6 +819,10 @@ async def _startup(state: AppState) -> None:
     if state.preset and not state.updates.blocked:
         for spec in state.preset.deployments:
             state.manager.create(spec)
+    try:
+        await suspend.resume_suspended(state)
+    except Exception as exc:  # noqa: BLE001 - a broken snapshot must never block startup
+        print(f"[kaggleui] Suspended-session restore failed: {exc}", flush=True)
     if ready:
         print(notify.card_text(state.main_url(), state.auth.admin_token,
                               state.auth.password if state.settings.access.password_enabled else None,

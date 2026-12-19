@@ -168,6 +168,7 @@ export interface Overview {
   main_url: string;
   streaming_ok: boolean;
   deployments: Deployment[];
+  suspended: { created_at: number | null; version?: string; deployments: number; train_jobs: number } | null;
   started_at: number;
 }
 

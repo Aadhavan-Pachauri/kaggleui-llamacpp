@@ -217,6 +217,12 @@ def launch(preset=None, *, block: bool = True, tunnel: str | None = None, port: 
            tls_self_signed: bool = False):
     load_kaggle_secrets()  # Kaggle secrets are readable from the kernel process; pass them down via env.
     paths = Paths(home).ensure()
+    from .suspend import peek as _suspend_peek
+
+    saved = _suspend_peek(paths)
+    if saved:
+        print(f"Found a suspended session snapshot ({saved.get('deployments', 0)} deployment(s), "
+              f"{saved.get('train_jobs', 0)} training job(s) will be restored automatically).", flush=True)
     existing = _read_state(paths)
     retained = existing if existing and saved_processes(paths) else {}
     current = installed_version()

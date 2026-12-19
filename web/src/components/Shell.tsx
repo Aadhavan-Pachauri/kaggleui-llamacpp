@@ -1,4 +1,4 @@
-import { Boxes, Braces, Gauge, GraduationCap, KeyRound, LayoutGrid, LogOut, MessageSquare, Moon, Plus, Search, Server, Sun, Download, CornerDownLeft } from "lucide-react";
+import { Boxes, Braces, Gauge, GraduationCap, KeyRound, LayoutGrid, LogOut, MessageSquare, Moon, Plus, Search, Server, Snowflake, Sun, Download, CornerDownLeft } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 
@@ -154,8 +154,42 @@ function MachineChip() {
 export function Shell({ children }: { children: ReactNode }) {
   const [theme, toggle] = useTheme();
   const [jump, setJump] = useState(false);
-  const { overview } = useLive();
+  const [suspendOpen, setSuspendOpen] = useState(false);
+  const [suspendBusy, setSuspendBusy] = useState(false);
+  const [suspendMsg, setSuspendMsg] = useState("");
+  const [suspendErr, setSuspendErr] = useState("");
+  const { overview, refresh } = useLive();
   const location = useLocation();
+
+  async function doSuspend() {
+    setSuspendBusy(true);
+    setSuspendErr("");
+    try {
+      const r = await api.suspend();
+      setSuspendMsg(`Snapshot saved: ${r.deployments} deployment(s), ${r.train_jobs} training job(s). run.sh written to ${r.script_path}. Nothing was stopped — stop/restart the Kaggle session whenever you're ready; the next launch restores everything.`);
+      refresh();
+    } catch (e) {
+      setSuspendErr(e instanceof Error ? e.message : "Suspend failed");
+    } finally {
+      setSuspendBusy(false);
+    }
+  }
+
+  async function doResume() {
+    setSuspendBusy(true);
+    setSuspendErr("");
+    try {
+      const r = await api.suspendResume();
+      setSuspendMsg("resumed" in r && r.resumed === false
+        ? "No saved snapshot found."
+        : `Restored: ${r.deployments ?? 0} deployment(s), ${r.train_jobs ?? 0} training job(s) relaunched.`);
+      refresh();
+    } catch (e) {
+      setSuspendErr(e instanceof Error ? e.message : "Resume failed");
+    } finally {
+      setSuspendBusy(false);
+    }
+  }
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -202,6 +236,9 @@ export function Shell({ children }: { children: ReactNode }) {
             <button onClick={() => api.logout().then(() => window.location.assign("/login"))} className="toolbar-icon hidden sm:inline-grid" aria-label="Sign out">
               <LogOut className="size-4" />
             </button>
+            <button onClick={() => setSuspendOpen(true)} className="toolbar-icon hidden sm:inline-grid" aria-label="Suspend session (freeze a restorable snapshot)" title="Suspend: freeze a restorable snapshot">
+              <Snowflake className="size-4" />
+            </button>
             <Link to="/deploy/new" className="ml-1 hidden sm:block">
               <Button size="sm" variant="primary">
                 <Plus className="size-3.5" />
@@ -229,6 +266,42 @@ export function Shell({ children }: { children: ReactNode }) {
         <CommunityLinks />
       </footer>
       <QuickJump open={jump} close={() => setJump(false)} />
+      {suspendOpen && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" onClick={() => setSuspendOpen(false)}>
+          <div className="w-full max-w-md rounded-2xl border border-line bg-panel p-5 shadow-xl" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Suspend session">
+            <div className="flex items-center gap-2">
+              <Snowflake className="size-5 text-signal" />
+              <h2 className="text-[16px] font-semibold">Suspend session</h2>
+            </div>
+            <p className="mt-2 text-[13px] leading-relaxed text-fg-2">
+              Freezes a snapshot into persistent storage: settings, running deployments and training jobs
+              (with their last checkpoint). <b>Nothing is stopped</b> — this session keeps running.
+              The generated <code className="font-mono">run.sh</code> embeds the snapshot itself, so in a fresh
+              session <code className="font-mono">bash run.sh</code> restores everything in one command.
+              Tip: enable the notebook&apos;s <b>Session Persistence → Files</b> (or Save Version with output)
+              so the files themselves survive a stopped session — otherwise models/engines are re-fetched
+              only as needed by run.sh.
+            </p>
+            {overview?.suspended && (
+              <p className="mt-2 rounded-lg border border-line bg-bg-2 px-3 py-2 text-[12.5px] text-fg-2">
+                Saved snapshot: {overview.suspended.deployments} deployment(s), {overview.suspended.train_jobs} training job(s)
+                {overview.suspended.created_at ? ` · ${new Date(overview.suspended.created_at * 1000).toLocaleString()}` : ""}.
+              </p>
+            )}
+            {suspendMsg && <p className="mt-3 text-[13px] text-signal">{suspendMsg}</p>}
+            {suspendErr && <p className="mt-3 text-[13px] text-worst">{suspendErr}</p>}
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <Button size="sm" variant="ghost" onClick={() => setSuspendOpen(false)}>Close</Button>
+              {overview?.suspended && (
+                <Button size="sm" variant="outline" onClick={doResume} disabled={suspendBusy}>Resume now</Button>
+              )}
+              <Button size="sm" variant="primary" onClick={doSuspend} disabled={suspendBusy}>
+                <Snowflake className="size-3.5" /> {suspendBusy ? "Freezing…" : "Freeze snapshot"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

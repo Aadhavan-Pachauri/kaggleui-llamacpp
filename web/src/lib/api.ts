@@ -140,6 +140,10 @@ export const api = {
   trainDatasetSearch: (q: string) =>
     request<{ datasets: { id: string; downloads: number; likes: number; tags?: string[]; splits?: Record<string, number> }[] }>(
       `/_kui/api/train/datasets/search?q=${encodeURIComponent(q)}`),
+  suspend: () => request<{ created_at: number; path: string; script_path: string; deployments: number; train_jobs: number }>(
+    "/_kui/api/suspend", { method: "POST" }),
+  suspendResume: () => request<{ resumed?: boolean; deployments?: number; train_jobs?: number }>(
+    "/_kui/api/suspend/resume", { method: "POST" }),
 };
 
 /** Calls to the public gateway from the Studio (cookie auth + studio header). */
