@@ -70,7 +70,6 @@ def _examples(ds, tokenizer) -> list[tuple[str, str | None]]:
 
 def run_finetune(spec: dict) -> dict:
     import torch
-    from datasets import load_dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainerCallback, TrainingArguments
 
     base = spec["base_model"]
@@ -78,12 +77,8 @@ def run_finetune(spec: dict) -> dict:
     seq_len = int(spec.get("seq_len") or 2048)
     out_dir = Path(spec["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    emit({"event": "progress", "phase": "dataset", "message": f"Loading dataset {spec['dataset']}"})
-    ds_spec = spec["dataset"]
-    if ds_spec.get("kind") == "file":
-        ds = load_dataset("json", data_files=ds_spec["path"], split="train")
-    else:
-        ds = load_dataset(ds_spec["id"], ds_spec.get("name") or None, split=ds_spec.get("split") or "train")
+    emit({"event": "progress", "phase": "dataset", "message": f"Loading dataset(s) {spec.get('datasets') or spec.get('dataset')}"})
+    ds = _load_combined(spec)
     emit({"event": "dataset", "rows": len(ds)})
     tokenizer = AutoTokenizer.from_pretrained(base, trust_remote_code=bool(spec.get("trust_remote_code")))
     if tokenizer.pad_token is None:
@@ -287,15 +282,31 @@ def row_to_text(row: dict) -> str:
     return ""
 
 
+def _dataset_entries(spec: dict) -> list[dict]:
+    raw = spec.get("datasets") or ([spec["dataset"]] if spec.get("dataset") else [])
+    return [e for e in raw if isinstance(e, dict)]
+
+
+def _load_combined(spec: dict):
+    """Load every configured dataset (HF or JSONL file), apply per-dataset repeat, concatenate + shuffle."""
+    from datasets import concatenate_datasets, load_dataset
+
+    parts = []
+    for entry in _dataset_entries(spec):
+        if entry.get("kind") == "file" or (entry.get("path") and not entry.get("id")):
+            ds = load_dataset("json", data_files=entry["path"], split="train")
+        else:
+            ds = load_dataset(entry["id"], entry.get("name") or None, split=entry.get("split") or "train")
+        parts.extend([ds] * max(1, int(entry.get("repeat") or 1)))
+    if not parts:
+        raise RuntimeError("no datasets configured")
+    combined = concatenate_datasets(parts) if len(parts) > 1 else parts[0]
+    return combined.shuffle(seed=int(spec.get("seed") or 42))
+
+
 def run_prep_text(spec: dict) -> dict:
     """Load a HF dataset / JSONL file and write one plain-text training file for llama-finetune."""
-    from datasets import load_dataset
-
-    ds_spec = spec["dataset"]
-    if ds_spec.get("kind") == "file":
-        ds = load_dataset("json", data_files=ds_spec["path"], split="train")
-    else:
-        ds = load_dataset(ds_spec["id"], ds_spec.get("name") or None, split=ds_spec.get("split") or "train")
+    ds = _load_combined(spec)
     texts = [t for t in (row_to_text(row) for row in ds) if t.strip()]
     if not texts:
         raise RuntimeError("Dataset produced no usable text (need text, prompt/completion, "

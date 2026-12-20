@@ -52,7 +52,8 @@ class AppState:
         self.bus = EventBus()
         self.probe = Probe(self.paths, fake=self.fake_hw)
         self.imports = ModelImports(self.paths.models / "imports", self.paths.envs)
-        self.catalog = CatalogService(self.probe.snapshot, imports_root=self.imports.root)
+        self.catalog = CatalogService(self.probe.snapshot, imports_root=self.imports.root,
+                                      hf_home=self.paths.hf_home)
         self.tunnels = TunnelManager(self.paths, on_change=lambda t: self.bus.publish("tunnel", t.info()))
         self.manager = DeploymentManager(self)
         self.train = TrainManager(self)

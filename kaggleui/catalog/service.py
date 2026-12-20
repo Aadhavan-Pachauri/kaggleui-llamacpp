@@ -35,9 +35,12 @@ SINGLE_FILE_NOTE = ("Single-file or original-format checkpoint (ComfyUI style), 
 
 
 class CatalogService:
-    def __init__(self, probe: Callable[[], HardwareProfile], imports_root: Path | None = None):
+    def __init__(self, probe: Callable[[], HardwareProfile], imports_root: Path | None = None,
+                 hf_home: Path | None = None):
         self.probe = probe
         self.imports_root = imports_root
+        self.hf_home = hf_home or Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+        self._downloaded_cache: tuple[float, frozenset[str]] = (0.0, frozenset())
         self.client = httpx.AsyncClient(timeout=20, headers={"User-Agent": "kaggleui/0.1"})
         self.curated: dict[str, list[dict]] = yaml.safe_load(CURATED_PATH.read_text()) or {}
         self._cache: dict[str, tuple[float, Any]] = {}
@@ -52,6 +55,35 @@ class CatalogService:
             task.cancel()
         await asyncio.gather(*self._pending.values(), return_exceptions=True)
         await self.client.aclose()
+
+    def downloaded_repo_ids(self) -> frozenset[str]:
+        """HF repo ids already present in the local Hub cache (downloaded at least once)."""
+        ts, cached = self._downloaded_cache
+        if time.time() - ts < 60:
+            return cached
+        hub = self.hf_home / "hub"
+        found: set[str] = set()
+        if hub.is_dir():
+            for entry in hub.iterdir():
+                if not entry.is_dir() or not entry.name.startswith("models--"):
+                    continue
+                snapshots = entry / "snapshots"
+                if snapshots.is_dir() and any(snapshots.iterdir()):
+                    found.add(entry.name[len("models--"):].replace("--", "/", 1))
+        frozen = frozenset(found)
+        self._downloaded_cache = (time.time(), frozen)
+        return frozen
+
+    def downloaded_models(self) -> list[dict]:
+        """Cache entries for the 'downloaded models' picker: repo id + local snapshot path."""
+        out = []
+        hub = self.hf_home / "hub"
+        for repo_id in sorted(self.downloaded_repo_ids()):
+            cache_dir = hub / ("models--" + repo_id.replace("/", "--"))
+            snap_root = cache_dir / "snapshots"
+            snapshot = next((str(p) for p in sorted(snap_root.iterdir()) if p.is_dir()), str(cache_dir))
+            out.append({"id": repo_id, "path": snapshot})
+        return out
 
     async def _cached(self, key: str, ttl: float, factory: Callable[[], Any]) -> Any:
         hit = self._cache.get(key)
@@ -163,6 +195,8 @@ class CatalogService:
         for it, f in zip(all_items, fits):
             it["fit"] = f.to_dict()
             it["brand"] = brands.describe(it["id"], it["name"], it["source"])
+            downloaded_ids = self.downloaded_repo_ids()
+            it["downloaded"] = it["source"] == "attached" or it["id"] in downloaded_ids
 
         hidden: list[dict] = []
         if not show_unsupported:
@@ -483,7 +517,7 @@ class CatalogService:
                 "params": f.get("params"), "size": f["size"], "variant": None, "variants": [],
                 "downloads": 0, "likes": 0, "updated": None, "gated": False, "capabilities": ["imported" if f.get("imported") else "attached"],
                 "experimental": bool(f.get("experimental")), "curated": False, "options": f.get("options", {}),
-                "recipe": f.get("recipe"), "url": f.get("url"), "attached": True,
+                "recipe": f.get("recipe"), "url": f.get("url"), "attached": True, "downloaded": True,
                 "min_sm": f.get("min_sm"), "min_vram": f.get("min_vram"),
                 **{key: f[key] for key in ("capabilities", "reasoning", "custom_code", "context_length") if key in f},
             })
@@ -722,10 +756,13 @@ class CatalogService:
         hw = self.probe()
         source, _, ident = key.partition(":")
         if source == "ollama":
-            return await self._ollama_detail(ident, hw)
-        if source == "hf":
-            return await self._hf_detail(ident, hw)
-        raise KeyError(key)
+            result = await self._ollama_detail(ident, hw)
+        elif source == "hf":
+            result = await self._hf_detail(ident, hw)
+        else:
+            raise KeyError(key)
+        result["downloaded"] = result.get("source") == "attached" or result.get("id") in self.downloaded_repo_ids()
+        return result
 
     async def assess_choice(self, key: str, variant: str | None = None, engine: str | None = None,
                             options: dict | None = None) -> dict:

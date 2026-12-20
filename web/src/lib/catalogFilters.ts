@@ -27,11 +27,12 @@ export interface CatalogFiltersState {
   includeUnknown: boolean;
   hideGated: boolean;
   hideExperimental: boolean;
+  downloadedOnly: boolean;
 }
 
 export function emptyFilters(): CatalogFiltersState {
   return { min: "", max: "", minCtx: "", capabilities: [], match: "all", brand: "", engines: {},
-    includeUnknown: false, hideGated: false, hideExperimental: false };
+    includeUnknown: false, hideGated: false, hideExperimental: false, downloadedOnly: false };
 }
 
 export function storedFilters(): CatalogFiltersState {
@@ -43,7 +44,7 @@ export function storedFilters(): CatalogFiltersState {
     if (CONTEXT_PRESETS.some(preset => preset.value === value.minCtx)) base.minCtx = value.minCtx;
     base.capabilities = CAPABILITY_FILTERS.filter(cap => Array.isArray(value.capabilities) && value.capabilities.includes(cap.id)).map(cap => cap.id);
     base.match = value.match === "any" ? "any" : "all";
-    for (const key of ["includeUnknown", "hideGated", "hideExperimental"] as const) base[key] = value[key] === true;
+    for (const key of ["includeUnknown", "hideGated", "hideExperimental", "downloadedOnly"] as const) base[key] = value[key] === true;
     for (const modality of ["text", "image", "video", "tts", "audio", "stt", "world", "mesh"] as const) {
       if (typeof value.engines?.[modality] === "string") base.engines[modality] = value.engines[modality].slice(0, 80);
     }
@@ -70,6 +71,7 @@ export function filterRequest(filters: CatalogFiltersState, modality: Modality) 
     capabilities: modality === "text" ? filters.capabilities : [],
     capability_match: filters.match, brand: filters.brand, engine: filters.engines[modality] ?? "",
     include_unknown: filters.includeUnknown, hide_gated: filters.hideGated, hide_experimental: filters.hideExperimental,
+    downloaded_only: filters.downloadedOnly,
   };
 }
 

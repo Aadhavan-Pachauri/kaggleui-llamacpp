@@ -94,6 +94,7 @@ export const api = {
     include_unknown?: boolean;
     hide_gated?: boolean;
     hide_experimental?: boolean;
+    downloaded_only?: boolean;
   }) => {
     const qs = new URLSearchParams({
       modality: p.modality,
@@ -110,10 +111,11 @@ export const api = {
     if (p.capability_match) qs.set("capability_match", p.capability_match);
     if (p.brand) qs.set("brand", p.brand);
     if (p.engine) qs.set("engine", p.engine);
-    for (const key of ["include_unknown", "hide_gated", "hide_experimental"] as const) if (p[key]) qs.set(key, "true");
+    for (const key of ["include_unknown", "hide_gated", "hide_experimental", "downloaded_only"] as const) if (p[key]) qs.set(key, "true");
     return request<SearchResult>(`/_kui/api/catalog/search?${qs}`);
   },
   detail: (key: string) => request<CatalogItem>(`/_kui/api/catalog/detail?key=${encodeURIComponent(key)}`),
+  downloadedModels: () => request<{ models: { id: string; path: string }[] }>("/_kui/api/catalog/downloaded"),
   assess: (body: { key: string; variant?: string | null; engine?: string | null; options?: Record<string, unknown> }) =>
     request<Assessment>("/_kui/api/catalog/assess", { method: "POST", body: JSON.stringify(body) }),
   deploy: (spec: DeploymentSpec) => request<Deployment>("/_kui/api/deployments", { method: "POST", body: json(spec) }),

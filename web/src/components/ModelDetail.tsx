@@ -12,7 +12,7 @@ import { FitGauge } from "./meters";
 import { ModelLogo } from "./ModelLogo";
 import { CapabilityTags } from "./CapabilityTags";
 import { effortLabel } from "../lib/capabilities";
-import { Button, Field, Input, Select, Slider, Toggle, VerdictTag } from "./ui";
+import { Button, Field, Input, Select, Slider, Textarea, Toggle, VerdictTag } from "./ui";
 
 export interface ModelChoice {
   item: CatalogItem;
@@ -137,6 +137,19 @@ function EngineOptions({
                     <option value="">Same as KV cache type</option>
                     {["f16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"].map((k) => <option key={k} value={k}>{k}</option>)}
                   </Select>
+                </Field>
+                <div className="sm:col-span-2">
+                  <Field label="LoRA adapters (GGUF)" hint="One adapter path per line, applied in order on top of this (frozen) GGUF — e.g. adapters you fine-tuned in Train. Empty = none.">
+                    <Textarea rows={2} value={(options.lora_adapters ?? []).join("\n")}
+                      placeholder={"/kaggle/working/kaggleui/train/fine-xxx/adapter.gguf"}
+                      onChange={(e) => {
+                        const adapters = e.target.value.split("\n").map((s) => s.trim()).filter(Boolean);
+                        set("lora_adapters", adapters.length ? adapters : undefined);
+                      }} />
+                  </Field>
+                </div>
+                <Field label="LoRA scale" hint="Adapter strength multiplier. 1 = as trained.">
+                  <Input type="number" step={0.05} min={0} value={n(options.lora_scale)} placeholder="1" onChange={(e) => set("lora_scale", e.target.value === "" ? "" : Number(e.target.value))} />
                 </Field>
                 <Field label="Image min tokens" hint="Vision models only: minimum tokens per image tile. Empty = projector default.">
                   <Input type="number" min={1} value={n(options.image_min_tokens)} placeholder="model default" onChange={(e) => set("image_min_tokens", e.target.value === "" ? "" : Number(e.target.value))} />

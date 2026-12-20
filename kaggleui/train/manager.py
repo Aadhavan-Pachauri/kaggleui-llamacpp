@@ -70,6 +70,34 @@ def _prefer_gguf(groups: list[dict]) -> dict | None:
     return max(groups, key=lambda g: g.get("size") or 0)
 
 
+def normalize_datasets(body: dict) -> list[dict]:
+    """Training datasets from a request body: `datasets` list (multi) or legacy single `dataset`."""
+    raw = body.get("datasets")
+    if isinstance(raw, list) and raw:
+        out = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            path = str(entry.get("path") or "").strip()
+            did = str(entry.get("id") or entry.get("dataset_id") or "").strip()
+            repeat = max(1, int(entry.get("repeat") or 1))
+            if path and not did:
+                out.append({"kind": "file", "path": path, "repeat": repeat})
+            elif did:
+                out.append({"kind": "hf", "id": did, "name": entry.get("name"),
+                            "split": entry.get("split") or "train", "repeat": repeat})
+        return out
+    dataset = body.get("dataset") if isinstance(body.get("dataset"), dict) else {}
+    ds_id = str(dataset.get("id") or body.get("dataset_id") or "").strip()
+    ds_path = str(dataset.get("path") or body.get("dataset_path") or "").strip()
+    if ds_path and not ds_id:
+        return [{"kind": "file", "path": ds_path, "repeat": 1}]
+    if ds_id:
+        return [{"kind": "hf", "id": ds_id, "name": dataset.get("name"),
+                 "split": dataset.get("split") or body.get("split") or "train", "repeat": 1}]
+    return []
+
+
 class _NativeTooBig(RuntimeError):
     """Native llama-finetune would not fit in RAM; auto mode falls back to the dequantize path."""
 
@@ -537,13 +565,12 @@ class TrainManager:
 
     async def create_finetune(self, body: dict) -> dict:
         base = str(body.get("base_model") or "").strip()
-        dataset = body.get("dataset") if isinstance(body.get("dataset"), dict) else {}
-        ds_id = str(dataset.get("id") or body.get("dataset_id") or "").strip()
-        ds_path = str(dataset.get("path") or body.get("dataset_path") or "").strip()
+        datasets = normalize_datasets(body)
         if not base:
             raise ValueError("base_model is required")
-        if not ds_id and not ds_path:
-            raise ValueError("A dataset is required: dataset_id (Hugging Face) or dataset_path (local JSONL)")
+        if not datasets:
+            raise ValueError("A dataset is required: datasets list (HF ids and/or local JSONL paths) "
+                             "or a single dataset_id / dataset_path")
         method = str(body.get("method") or "lora").lower()
         if method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}")
@@ -559,9 +586,7 @@ class TrainManager:
         job_dir = self.state.paths.home / "train" / "pending"
         spec: dict = {
             "kind": "finetune", "base_model": base, "method": method,
-            "dataset": ({"kind": "file", "path": ds_path} if ds_path and not ds_id else
-                        {"kind": "hf", "id": ds_id, "name": dataset.get("name"),
-                         "split": dataset.get("split") or body.get("split") or "train"}),
+            "datasets": datasets, "dataset": datasets[0],
             "epochs": float(body.get("epochs") or 1), "lr": float(body.get("lr") or (5e-5 if method == "full" else 1e-4)),
             "seq_len": int(body.get("seq_len") or 2048), "batch_size": int(body.get("batch_size") or 1),
             "grad_accum": int(body.get("grad_accum") or 1), "rank": int(body.get("rank") or 16),
@@ -582,7 +607,8 @@ class TrainManager:
             "output_dir": str(job_dir),
         }
         job = self._new_job("finetune", spec, {"label": f"{method} · {base}", "method": method,
-                                              "backend": backend, "base_model": base, "dataset": ds_id or ds_path,
+                                              "backend": backend, "base_model": base,
+                                              "dataset": ", ".join((d.get("id") or d.get("path") or "") for d in datasets)[:140],
                                               "gguf": bool(body.get("gguf")), "adapter_base": None,
                                               "resolved_base": None,
                                               "output_format": output_format, "quant": quant if output_format == "gguf" else None})

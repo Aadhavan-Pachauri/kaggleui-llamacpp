@@ -321,7 +321,8 @@ def create_app(state: AppState) -> FastAPI:
                              fit: str = "all", live: bool = True, min_params: float | None = None,
                              max_params: float | None = None, min_ctx: int | None = None, capabilities: str = "",
                              capability_match: str = "all", brand: str = "", engine: str = "", include_unknown: bool = False,
-                             hide_gated: bool = False, hide_experimental: bool = False):
+                             hide_gated: bool = False, hide_experimental: bool = False,
+                             downloaded_only: bool = False):
         require_admin(request)
         if modality not in MODALITIES:
             raise HTTPException(400, "unknown modality")
@@ -329,7 +330,8 @@ def create_app(state: AppState) -> FastAPI:
             filters = CatalogFilters(min_params=min_params, max_params=max_params, min_ctx=min_ctx,
                                      capabilities=tuple(sorted({cap.strip().lower() for cap in capabilities.split(",") if cap.strip()})),
                                      capability_match=capability_match, brand=brand.strip().lower(), engine=engine.strip(),
-                                     include_unknown=include_unknown, hide_gated=hide_gated, hide_experimental=hide_experimental)
+                                     include_unknown=include_unknown, hide_gated=hide_gated,
+                                     hide_experimental=hide_experimental, downloaded_only=downloaded_only)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return await state.catalog.search(modality, q, source, sort, max(1, min(limit, 300)), show_unsupported,
@@ -344,6 +346,12 @@ def create_app(state: AppState) -> FastAPI:
             raise HTTPException(404, "Unknown model") from e
         except Exception as e:  # noqa: BLE001
             raise HTTPException(502, f"Couldn't load model details: {e}") from e
+
+    @app.get("/_kui/api/catalog/downloaded")
+    async def catalog_downloaded(request: Request):
+        """Models already in the local HF cache (downloaded at least once)."""
+        require_admin(request)
+        return {"models": state.catalog.downloaded_models()}
 
     @app.post("/_kui/api/catalog/assess")
     async def catalog_assess(request: Request):
@@ -481,6 +489,20 @@ def create_app(state: AppState) -> FastAPI:
         dataset_id = str(body.get("dataset_id") or "")
         rows = body.get("rows")
         rows_source = "given"
+        if not rows and isinstance(body.get("datasets"), list) and body["datasets"]:
+            total, complete = 0, True
+            for entry in body["datasets"]:
+                if not isinstance(entry, dict):
+                    continue
+                r = entry.get("rows")
+                if not r and entry.get("id"):
+                    r = await fetch_dataset_rows(entry["id"], str(entry.get("split") or "train"))
+                if not r:
+                    complete = False
+                    break
+                total += int(r) * max(1, int(entry.get("repeat") or 1))
+            if complete and total:
+                rows, rows_source = total, "multi-dataset"
         if not rows and dataset_id:
             rows = await fetch_dataset_rows(dataset_id, str(body.get("split") or "train"))
             rows_source = "huggingface" if rows else "unknown"

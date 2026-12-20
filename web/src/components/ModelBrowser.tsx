@@ -95,6 +95,7 @@ export function ModelCard({
         <CapabilityTags capabilities={item.capabilities} />
         {item.bf16_saved ? <Chip>BF16 · saves {bytes(item.bf16_saved)}</Chip> : null}
         {item.experimental && <Chip tone="warn">experimental</Chip>}
+        {item.downloaded && <Chip>Downloaded</Chip>}
       </div>
       <div className="mt-auto">
         {unsupported ? <p className="text-[12px] text-fg-3">View the published model and its requirements.</p> : <FitGauge fit={f} devices={devices} />}

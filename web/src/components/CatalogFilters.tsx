@@ -96,6 +96,7 @@ export function CatalogFilterPanel({ value, onChange, modality, facets }: Props)
     <div className="mt-4 flex flex-wrap gap-x-6 gap-y-3 border-t border-line pt-3">
       <Toggle checked={value.hideGated} onChange={hideGated => set({ hideGated })} label={<span className="text-[12px] font-normal">No gated weights</span>} />
       <Toggle checked={value.hideExperimental} onChange={hideExperimental => set({ hideExperimental })} label={<span className="text-[12px] font-normal">Hide experimental runners</span>} />
+      <Toggle checked={value.downloadedOnly} onChange={downloadedOnly => set({ downloadedOnly })} label={<span className="text-[12px] font-normal">Downloaded only</span>} />
     </div>
   </section>;
 }
@@ -116,6 +117,7 @@ export function activeFilters({ value, modality, facets, onChange }: Props) {
   if (engine) chips.push({ label: facets?.engines.find(entry => entry.id === engine)?.label ?? engine, remove: () => set({ engines: { ...value.engines, [modality]: "" } }) });
   if (value.hideGated) chips.push({ label: "No gated weights", remove: () => set({ hideGated: false }) });
   if (value.hideExperimental) chips.push({ label: "No experimental runners", remove: () => set({ hideExperimental: false }) });
+  if (value.downloadedOnly) chips.push({ label: "Downloaded only", remove: () => set({ downloadedOnly: false }) });
   return chips;
 }
 

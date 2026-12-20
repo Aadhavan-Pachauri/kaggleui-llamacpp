@@ -20,6 +20,7 @@ class CatalogFilters:
     include_unknown: bool = False
     hide_gated: bool = False
     hide_experimental: bool = False
+    downloaded_only: bool = False
 
     def __post_init__(self):
         for value in (self.min_params, self.max_params):
@@ -37,9 +38,12 @@ class CatalogFilters:
     @property
     def active(self) -> bool:
         return any((self.min_params is not None, self.max_params is not None, self.min_ctx is not None,
-                    self.capabilities, self.brand, self.engine, self.hide_gated, self.hide_experimental))
+                    self.capabilities, self.brand, self.engine, self.hide_gated, self.hide_experimental,
+                    self.downloaded_only))
 
     def matches(self, item: dict) -> bool:
+        if self.downloaded_only and not item.get("downloaded"):
+            return False
         if self.brand and item["brand"]["id"] != self.brand:
             return False
         if self.engine and item.get("engine") != self.engine:

@@ -250,6 +250,7 @@ export interface CatalogItem {
   spec: DeploymentSpec | null;
   library?: string | null;
   files?: number;
+  downloaded?: boolean;
   context_length?: number | null;
 }
 

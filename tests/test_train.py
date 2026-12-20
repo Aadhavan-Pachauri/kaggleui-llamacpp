@@ -62,6 +62,39 @@ def test_tensor_to_numpy_exact_quantized_values():
         tensor_to_numpy(FakeTensor("PTQ1_0", np.array([1], dtype=np.uint8), (1,)))
 
 
+def test_normalize_datasets_multi_and_legacy():
+    from kaggleui.train.manager import normalize_datasets
+
+    multi = normalize_datasets({"datasets": [
+        {"id": "a/b", "split": "train", "repeat": 2},
+        {"path": "/data/local.jsonl", "repeat": 3},
+        {"id": "c/d"},
+        {"bad": True},
+    ]})
+    assert multi == [
+        {"kind": "hf", "id": "a/b", "name": None, "split": "train", "repeat": 2},
+        {"kind": "file", "path": "/data/local.jsonl", "repeat": 3},
+        {"kind": "hf", "id": "c/d", "name": None, "split": "train", "repeat": 1},
+    ]
+    legacy = normalize_datasets({"dataset_id": "x/y"})
+    assert legacy == [{"kind": "hf", "id": "x/y", "name": None, "split": "train", "repeat": 1}]
+    assert normalize_datasets({}) == []
+
+
+def test_downloaded_repo_ids_scan(state, tmp_path):
+    from kaggleui.catalog.service import CatalogService
+
+    hf_home = tmp_path / "hf"
+    snap = hf_home / "hub" / "models--Qwen--Qwen3-8B" / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    (snap / "model.gguf").write_bytes(b"x")
+    (hf_home / "hub" / "models--empty--repo").mkdir(parents=True)  # no snapshots: not downloaded
+    svc = CatalogService(lambda: state.probe.snapshot(), hf_home=hf_home)
+    assert svc.downloaded_repo_ids() == {"Qwen/Qwen3-8B"}
+    models = svc.downloaded_models()
+    assert models and models[0]["id"] == "Qwen/Qwen3-8B" and models[0]["path"].endswith("abc123")
+
+
 def test_estimate_scales_with_epochs_and_rows():
     one = estimate_training(params_b=7, rows=1000, epochs=1, method="qlora")
     many = estimate_training(params_b=7, rows=1000, epochs=3, method="qlora")

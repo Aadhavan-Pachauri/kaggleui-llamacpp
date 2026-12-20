@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ArrowRight, Check, Database, GraduationCap, Loader, Play, RefreshCw, Rocket, Scissors, Square } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ArrowLeft, ArrowRight, Check, Database, GraduationCap, Loader, Play, RefreshCw, Rocket, Scissors, Square, X } from "lucide-react";
+import { useState } from "react";
 
 import { Button, Field, Input, Select, Toggle } from "../components/ui";
 import { api } from "../lib/api";
@@ -134,6 +134,11 @@ export default function Train() {
     queryFn: api.modelImports,
     enabled: step === 0 && modelTab === "machine",
   });
+  const downloadedCache = useQuery({
+    queryKey: ["downloaded-models"],
+    queryFn: api.downloadedModels,
+    enabled: step === 0 && modelTab === "machine",
+  });
   const deployments = (overview?.deployments ?? []).filter((d) => d.spec.modality === "text");
 
   const pickCatalog = (item: CatalogItem) => {
@@ -164,11 +169,10 @@ export default function Train() {
     }
   };
 
-  // Step 2: dataset
+  // Step 2: datasets (multi-select, each with its own split + repeat count)
+  interface DsPick { id?: string; path?: string; splits?: Record<string, number>; split: string; repeat: number }
   const [dsQuery, setDsQuery] = useState("");
-  const [pickedDs, setPickedDs] = useState<{ id: string; splits?: Record<string, number> } | null>(null);
-  const [split, setSplit] = useState("train");
-  const [manual, setManual] = useState(false);
+  const [selectedDs, setSelectedDs] = useState<DsPick[]>([]);
   const [manualId, setManualId] = useState("");
   const [manualPath, setManualPath] = useState("");
   const debouncedDs = useDebounced(dsQuery, 400);
@@ -177,11 +181,18 @@ export default function Train() {
     queryFn: () => api.trainDatasetSearch(debouncedDs),
     enabled: step === 1 && debouncedDs.trim().length >= 2,
   });
-  const datasetReady = manual ? !!(manualId.trim() || manualPath.trim()) : !!pickedDs?.id;
-  const splitOptions = useMemo(() => {
-    const keys = Object.keys(pickedDs?.splits ?? {});
-    return keys.length ? keys : ["train"];
-  }, [pickedDs]);
+  const datasetReady = selectedDs.length > 0;
+  const toggleDs = (d: { id: string; splits?: Record<string, number> }) =>
+    setSelectedDs((prev) => prev.some((x) => x.id === d.id)
+      ? prev.filter((x) => x.id !== d.id)
+      : [...prev, { id: d.id, splits: d.splits, split: d.splits?.train ? "train" : (Object.keys(d.splits ?? {})[0] ?? "train"), repeat: 1 }]);
+  const updateDs = (idx: number, patch: Partial<DsPick>) =>
+    setSelectedDs((prev) => prev.map((d, i) => (i === idx ? { ...d, ...patch } : d)));
+  const addManualDs = () => {
+    if (manualId.trim()) setSelectedDs((prev) => [...prev, { id: manualId.trim(), split: "train", repeat: 1 }]);
+    else if (manualPath.trim()) setSelectedDs((prev) => [...prev, { path: manualPath.trim(), split: "train", repeat: 1 }]);
+    setManualId(""); setManualPath("");
+  };
 
   // Step 3: settings
   const [method, setMethod] = useState<"full" | "lora" | "qlora">("qlora");
@@ -198,15 +209,15 @@ export default function Train() {
   const [rowsOverride, setRowsOverride] = useState("");
   const [ftError, setFtError] = useState("");
 
-  const datasetBody = () => manualPath.trim() && !manualId.trim()
-    ? { path: manualPath.trim() }
-    : { id: (manual ? manualId.trim() : pickedDs?.id ?? ""), split };
-  const datasetIdForEstimate = manual ? manualId.trim() : pickedDs?.id ?? "";
+  const datasetsBody = () => selectedDs.map((d) => d.path
+    ? { path: d.path, repeat: d.repeat }
+    : { id: d.id ?? "", split: d.split, repeat: d.repeat });
 
   // Live estimate: recomputes (debounced) as the wizard settings change; shown in the sticky left panel.
   const estInput = {
-    base_model: picked?.base, dataset_id: datasetIdForEstimate || undefined, backend,
-    rows: num(rowsOverride) ?? pickedDs?.splits?.[split], method, epochs: num(epochs) ?? 1,
+    base_model: picked?.base, backend,
+    datasets: selectedDs.map((d) => ({ id: d.id, split: d.split, rows: d.splits?.[d.split], repeat: d.repeat })),
+    rows: num(rowsOverride), method, epochs: num(epochs) ?? 1,
     seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
   };
   const estKey = JSON.stringify(estInput);
@@ -221,7 +232,7 @@ export default function Train() {
 
   const launchFinetune = useMutation({
     mutationFn: () => api.trainFinetune({
-      base_model: picked?.base ?? "", method, backend, gguf: !!picked?.gguf, dataset: datasetBody(),
+      base_model: picked?.base ?? "", method, backend, gguf: !!picked?.gguf, datasets: datasetsBody(),
       epochs: num(epochs) ?? 1, lr: num(lr), rank: num(rank) ?? 16,
       seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
       packing, output_format: outputFormat, ...(outputFormat === "gguf" ? { quant } : {}),
@@ -359,7 +370,7 @@ export default function Train() {
               <Check className="size-4 text-signal" />
               <span className="font-medium">{picked.label}</span>
               <span className="min-w-0 truncate font-mono text-[12px] text-fg-2">{picked.detail}</span>
-              {picked.gguf && <span className="shrink-0 rounded-[5px] bg-panel-3 px-1.5 py-px text-[11px] text-fg-2">GGUF · trains safetensors twin</span>}
+              {picked.gguf && <span className="shrink-0 rounded-[5px] bg-panel-3 px-1.5 py-px text-[11px] text-fg-2">GGUF · frozen-base adapter</span>}
               <button type="button" className="ml-auto text-[12px] text-fg-2 underline underline-offset-2" onClick={() => setPicked(null)}>Change</button>
             </div>
           )}
@@ -373,7 +384,7 @@ export default function Train() {
                   const gguf = isGgufRef(item.engine, item.id);
                   return modelRow(item.key, item.name,
                     [item.id, item.params ? paramsLabel(item.params) : null, item.size ? bytes(item.size) : null].filter(Boolean).join(" · "),
-                    gguf ? "GGUF → twin" : (item.engine_label ?? item.engine),
+                    gguf ? "GGUF" : (item.engine_label ?? item.engine),
                     () => pickCatalog(item),
                     picked?.base === item.id);
                 })}
@@ -402,6 +413,19 @@ export default function Train() {
                 </div>
               </div>
               <div>
+                <div className="readout mb-2">Downloaded (HF cache on this machine)</div>
+                <div className="space-y-1.5">
+                  {(downloadedCache.data?.models ?? []).map((m) => modelRow(
+                    `cache:${m.id}`, m.id, m.path,
+                    "downloaded",
+                    () => pickPath(m.id, m.id, null),
+                    picked?.base === m.id))}
+                  {!(downloadedCache.data?.models.length) && !downloadedCache.isFetching && (
+                    <p className="text-[13px] text-fg-3">Nothing downloaded yet. Models you deploy or import are cached here for reuse.</p>
+                  )}
+                </div>
+              </div>
+              <div>
                 <div className="readout mb-2">Imported downloads</div>
                 <div className="space-y-1.5">
                   {(imports.data ?? []).filter((j) => j.status === "complete").flatMap((j) =>
@@ -422,47 +446,63 @@ export default function Train() {
 
       {step === 1 && (
         <section className="rounded-xl border border-line bg-bg-2 p-4">
-          <h2 className="readout mb-3 flex items-center gap-2"><Database className="size-4" /> 2 · Choose the dataset</h2>
-          {pickedDs && !manual && (
-            <div className="mb-3 rounded-lg border border-signal/40 bg-signal-soft px-3 py-2 text-[13px]">
-              <span className="font-mono">{pickedDs.id}</span>
-              {pickedDs.splits?.[split] ? <span className="ml-2 font-mono text-[12px] text-fg-2">{pickedDs.splits[split].toLocaleString()} rows in {split}</span> : null}
+          <h2 className="readout mb-3 flex items-center gap-2"><Database className="size-4" /> 2 · Choose datasets (one or many)</h2>
+          {selectedDs.length > 0 && (
+            <div className="mb-3 space-y-1.5">
+              {selectedDs.map((d, i) => (
+                <div key={`${d.id ?? d.path}-${i}`} className="flex flex-wrap items-center gap-2 rounded-lg border border-signal/40 bg-signal-soft px-3 py-2 text-[12.5px]">
+                  <span className="min-w-0 flex-1 truncate font-mono">{d.path ?? d.id}</span>
+                  {d.splits ? (
+                    <Select value={d.split} onChange={(e) => updateDs(i, { split: e.target.value })}>
+                      {Object.keys(d.splits).map((s) => (
+                        <option key={s} value={s}>{s}{d.splits?.[s] ? ` (${d.splits[s].toLocaleString()} rows)` : ""}</option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <span className="font-mono text-fg-3">{d.split}</span>
+                  )}
+                  <label className="flex items-center gap-1 text-fg-3">
+                    repeat ×
+                    <Input type="number" min={1} className="h-8 w-16 font-mono" value={d.repeat}
+                      onChange={(e) => updateDs(i, { repeat: Math.max(1, Number(e.target.value) || 1) })} />
+                  </label>
+                  <button type="button" aria-label={`Remove ${d.id ?? d.path}`}
+                    onClick={() => setSelectedDs((prev) => prev.filter((_, j) => j !== i))}>
+                    <X className="size-4 text-fg-2" />
+                  </button>
+                </div>
+              ))}
+              <p className="text-[12px] text-fg-3">All selected datasets are concatenated (each repeated as set) and shuffled before training.</p>
             </div>
           )}
           <div className="space-y-3">
-            <Input value={dsQuery} onChange={(e) => { setDsQuery(e.target.value); setManual(false); }} placeholder="Search datasets on Hugging Face… (e.g. alpaca, dolly, open-instruct)" />
+            <Input value={dsQuery} onChange={(e) => setDsQuery(e.target.value)} placeholder="Search datasets on Hugging Face… (e.g. alpaca, dolly, open-instruct) — click to add" />
             {dsResults.isFetching && !dsResults.data && <p className="flex items-center gap-2 text-[13px] text-fg-3"><Loader className="size-4 animate-spin" /> Searching…</p>}
-            <div className="max-h-[380px] space-y-1.5 overflow-y-auto pr-1 scroll-thin">
+            <div className="max-h-[320px] space-y-1.5 overflow-y-auto pr-1 scroll-thin">
               {(dsResults.data?.datasets ?? []).map((d) => modelRow(
                 d.id, d.id,
                 [d.splits?.train ? `${d.splits.train.toLocaleString()} train rows` : null,
                  `${d.downloads.toLocaleString()} downloads`, ...(d.tags ?? [])].filter(Boolean).join(" · "),
                 null,
-                () => { setPickedDs({ id: d.id, splits: d.splits }); setSplit(d.splits?.train ? "train" : (Object.keys(d.splits ?? {})[0] ?? "train")); setManual(false); },
-                pickedDs?.id === d.id))}
+                () => toggleDs(d),
+                selectedDs.some((x) => x.id === d.id)))}
               {debouncedDs.trim().length >= 2 && dsResults.data?.datasets.length === 0 && !dsResults.isFetching && (
                 <p className="text-[13px] text-fg-3">No datasets found for “{debouncedDs}”.</p>
               )}
             </div>
-            {pickedDs && !manual && (
-              <Field label="Split" hint="The part of the dataset used for training.">
-                <Select value={split} onChange={(e) => setSplit(e.target.value)}>
-                  {splitOptions.map((s) => <option key={s} value={s}>{s}{pickedDs.splits?.[s] ? ` (${pickedDs.splits[s].toLocaleString()} rows)` : ""}</option>)}
-                </Select>
-              </Field>
-            )}
             <div>
-              <button type="button" className="text-[12.5px] text-fg-2 underline underline-offset-2" onClick={() => setManual(!manual)}>
-                {manual ? "Hide manual entry" : "Enter a dataset ID or local file manually"}
-              </button>
-              {manual && (
-                <div className="mt-2 grid gap-3 sm:grid-cols-2">
-                  <Field label="Dataset ID (Hugging Face)"><Input value={manualId} onChange={(e) => setManualId(e.target.value)} placeholder="owner/dataset" className="font-mono" /></Field>
-                  <Field label="…or local JSONL path"><Input value={manualPath} onChange={(e) => setManualPath(e.target.value)} placeholder="/kaggle/input/data.jsonl" className="font-mono" /></Field>
-                </div>
-              )}
+              <div className="mb-2 text-[12.5px] font-medium text-fg-2">…or add manually</div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Dataset ID (Hugging Face)"><Input value={manualId} onChange={(e) => setManualId(e.target.value)} placeholder="owner/dataset" className="font-mono" /></Field>
+                <Field label="…or local JSONL path"><Input value={manualPath} onChange={(e) => setManualPath(e.target.value)} placeholder="/kaggle/input/data.jsonl" className="font-mono" /></Field>
+              </div>
+              <div className="mt-2">
+                <Button size="sm" variant="outline" onClick={addManualDs} disabled={!manualId.trim() && !manualPath.trim()}>
+                  Add dataset
+                </Button>
+              </div>
             </div>
-            <p className="text-[12px] text-fg-3">Works with text, prompt/completion, instruction/output, or chat messages columns. The worker downloads the dataset automatically.</p>
+            <p className="text-[12px] text-fg-3">Works with text, prompt/completion, instruction/output, or chat messages columns. The worker downloads the datasets automatically.</p>
           </div>
         </section>
       )}
@@ -534,7 +574,7 @@ export default function Train() {
                 </dd>
               </>
             )}
-            <dt className="text-fg-3">Dataset</dt><dd className="break-all font-mono text-[12.5px]">{manualPath.trim() && !manualId.trim() ? manualPath : `${datasetIdForEstimate} · ${split}`}</dd>
+            <dt className="text-fg-3">Datasets</dt><dd className="break-all font-mono text-[12.5px]">{selectedDs.map((d) => `${d.path ?? `${d.id} · ${d.split}`}${d.repeat > 1 ? ` ×${d.repeat}` : ""}`).join(" + ") || "—"}</dd>
             <dt className="text-fg-3">Method</dt><dd>{method} · {backend} backend</dd>
             <dt className="text-fg-3">Run</dt><dd>{epochs} epoch(s) · lr {lr || "auto"} · seq {seqLen} · batch {batchSize}×{gradAccum}{packing ? " · packed" : ""}</dd>
             <dt className="text-fg-3">Output</dt><dd>{outputFormat}{outputFormat === "gguf" ? ` (${quant})` : ""}</dd>
