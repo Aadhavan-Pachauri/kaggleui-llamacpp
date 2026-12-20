@@ -195,6 +195,7 @@ export default function Train() {
   const [outputFormat, setOutputFormat] = useState<"adapter" | "merged" | "gguf">("gguf");
   const [quant, setQuant] = useState("Q4_K_M");
   const [packing, setPacking] = useState(true);
+  const [rowsOverride, setRowsOverride] = useState("");
   const [ftError, setFtError] = useState("");
 
   const datasetBody = () => manualPath.trim() && !manualId.trim()
@@ -204,8 +205,8 @@ export default function Train() {
 
   // Live estimate: recomputes (debounced) as the wizard settings change; shown in the sticky left panel.
   const estInput = {
-    base_model: picked?.base, dataset_id: datasetIdForEstimate || undefined,
-    rows: pickedDs?.splits?.[split], method, epochs: num(epochs) ?? 1,
+    base_model: picked?.base, dataset_id: datasetIdForEstimate || undefined, backend,
+    rows: num(rowsOverride) ?? pickedDs?.splits?.[split], method, epochs: num(epochs) ?? 1,
     seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
   };
   const estKey = JSON.stringify(estInput);
@@ -315,8 +316,15 @@ export default function Train() {
                   <div className="flex justify-between"><dt className="text-fg-3">Hardware</dt><dd>{estimate.gpus}× GPU @ {estimate.gpu_tflops} TFLOPS</dd></div>
                 </dl>
                 <p className="text-[11px] leading-relaxed text-fg-3">{estimate.assumptions}</p>
+                {estimate.backend_note && <p className="text-[11px] leading-relaxed text-fg-3">{estimate.backend_note}</p>}
               </div>
             ) : null}
+            <div className="mt-3 border-t border-line pt-3">
+              <label className="text-[11.5px] font-medium text-fg-2" htmlFor="rows-override">Dataset rows (override)</label>
+              <Input id="rows-override" type="number" min={1} value={rowsOverride} onChange={(e) => setRowsOverride(e.target.value)}
+                placeholder="auto-detected" className="mt-1 font-mono" />
+              <p className="mt-1 text-[11px] text-fg-3">If the Hub doesn&apos;t report a row count, type it here.</p>
+            </div>
           </div>
         </aside>
 
@@ -519,9 +527,10 @@ export default function Train() {
               <>
                 <dt className="text-fg-3">Training source</dt>
                 <dd>
-                  The GGUF&apos;s own weights: dequantized exactly (1-bit values expanded), adapter trained
-                  with the base frozen, then served on the frozen GGUF via <code className="font-mono">--lora</code> —
-                  or natively fine-tuned when the model is small enough. No external full-precision repo needed.
+                  The GGUF&apos;s own quantized weights, base frozen: a LoRA adapter learns the post-quantization
+                  fix on top of the exact values and is served on the original GGUF via <code className="font-mono">--lora</code>.
+                  (PTQ1_0/PQ2_0 files can&apos;t be expanded by any open tool — the PrismML quantizer refuses — so for
+                  those, pick a higher-precision quant file of this model to train from; output requantizes back.)
                 </dd>
               </>
             )}

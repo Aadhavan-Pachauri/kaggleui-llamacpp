@@ -405,12 +405,36 @@ def _as_str_list(value) -> list[str]:
     return out
 
 
+def tensor_to_numpy(tensor, dequantize_fn=None):
+    """Exact quantized values expanded in memory (the base the adapter trains against).
+
+    F16/F32 tensors pass through; quantized tensors go through gguf-py's dequantize
+    (Q4/Q8/IQ/MXFP4…), i.e. the identical values llama.cpp computes with — the GGUF file
+    itself is never converted or modified. Raises RuntimeError for unsupported types.
+    """
+    import numpy as np
+
+    ttype = tensor.tensor_type
+    name = str(getattr(ttype, "name", ttype)).upper()
+    if name in ("F16", "F32", "BF16", "F64", "I8", "I16"):
+        arr = np.asarray(tensor.data)
+    else:
+        if dequantize_fn is None:
+            raise RuntimeError(f"UNSUPPORTED_TENSOR_TYPE:{name}")
+        arr = dequantize_fn(np.asarray(tensor.data), ttype)
+    expected = tuple(int(d) for d in tensor.shape)
+    if arr.size == int(np.prod(expected)):
+        arr = arr.reshape(expected)
+    return arr
+
+
 def run_gguf_to_hf(spec: dict) -> dict:
-    """Convert an F16 GGUF (dequantized by llama-quantize) into a trainable HF safetensors dir."""
+    """Convert a GGUF into a trainable HF safetensors dir (quantized values expanded in memory)."""
     import sys as _sys
 
     _sys.path.insert(0, spec["gguf_py_dir"])
     import gguf  # noqa: PLC0415  (vendored in the llama.cpp clone)
+    import gguf.quants as gguf_quants  # noqa: PLC0415
     import numpy as np
     import torch
     from safetensors.torch import save_file
@@ -469,10 +493,7 @@ def run_gguf_to_hf(spec: dict) -> dict:
 
     for tensor in reader.tensors:
         hf_name = map_tensor_name(tensor.name)
-        arr = np.asarray(tensor.data)
-        expected = tuple(int(d) for d in tensor.shape)
-        if arr.size == int(np.prod(expected)):
-            arr = arr.reshape(expected)
+        arr = tensor_to_numpy(tensor, gguf_quants.dequantize)
         weight = torch.from_numpy(np.array(arr, copy=False)).to(torch.bfloat16)
         nbytes = weight.numel() * 2
         if shard_state and shard_size + nbytes > shard_bytes:

@@ -307,17 +307,42 @@ class TrainManager:
         return str(first), str(first)
 
     async def _dequantize_to_hf(self, job: dict, ctx: EngineContext, base: str) -> tuple[str, str]:
-        """GGUF -> F16 (fork quantizer) -> HF safetensors dir: train on the GGUF's own weights."""
+        """GGUF -> HF safetensors dir at the file's exact quantized values (base stays frozen).
+
+        First tries direct conversion (gguf-py expands quantized tensors in memory — the GGUF
+        file itself is never modified or converted). Falls back to llama-quantize F16 for
+        tensor types gguf-py cannot expand.
+        """
         _src, gguf_file = await self._resolve_gguf_preferred(ctx, base)
         if not gguf_file:
-            raise RuntimeError(f"No GGUF file found for {base}; native/dequantize training needs a GGUF base.")
-        flavor = self._prism_flavor(base, gguf_file)
-        qbin, script = await self._tools(ctx, flavor)
+            raise RuntimeError(f"No GGUF file found for {base}; GGUF training needs a GGUF base file.")
         job_dir = Path(job["job_dir"])
+        out_dir = job_dir / "hf-model"
+        py = await self._python(ctx)
+        _qb, script = await self._tools(ctx, self._prism_flavor(base, gguf_file))
+        gguf_py_dir = str(Path(script).parent / "gguf-py")
+
+        async def convert(src_file: str) -> bool:
+            conv_spec = {"kind": "gguf_to_hf", "gguf_path": src_file, "output_dir": str(out_dir),
+                         "gguf_py_dir": gguf_py_dir}
+            spec_file = job_dir / "dequantize-spec.json"
+            spec_file.write_text(json.dumps(conv_spec))
+            rc = await run_cmd([py, "-m", "kaggleui.train.worker", str(spec_file)],
+                               env=ctx.env({"PYTHONPATH": worker_pythonpath(ctx)}), on_line=ctx.log)
+            return rc == 0 and (out_dir / "config.json").exists()
+
+        self._on_line(job["id"], f"Loading {Path(gguf_file).name} at its exact quantized values "
+                                 "(base frozen; the adapter trains on top — no converted copy is kept)")
+        if await convert(gguf_file):
+            self._on_line(job["id"], f"Converted GGUF weights to {out_dir} for training")
+            return str(out_dir), gguf_file
+
+        # Fallback for tensor types gguf-py can't expand: dequantize to F16 with the quantizer binary.
+        flavor = self._prism_flavor(base, gguf_file)
+        qbin, _script = await self._tools(ctx, flavor)
         f16 = job_dir / "dequantized-f16.gguf"
-        self._on_line(job["id"], f"Dequantizing {Path(gguf_file).name} to F16 with the "
-                                 f"{'PrismML' if flavor.endswith('prism') else 'llama.cpp'} quantizer "
-                                 "(this is the exact 1-bit/quantized weights, expanded)")
+        self._on_line(job["id"], "Direct conversion unavailable for some tensors; dequantizing via "
+                                 f"the {'PrismML' if flavor.endswith('prism') else 'llama.cpp'} quantizer…")
         tail: deque[str] = deque(maxlen=30)
 
         def capture(line: str) -> None:
@@ -329,21 +354,14 @@ class TrainManager:
             if any("requantizing from type" in line for line in tail):
                 raise RuntimeError(
                     f"The quantizer refuses to dequantize from {Path(gguf_file).name} "
-                    "(requantizing from a 1-bit/ternary type is disabled in the PrismML fork). "
-                    "Train from a higher-precision file of this model (F16/Q8_0/Q6_K…) or its "
-                    "safetensors repo instead — the result still requantizes back to PTQ1_0/PQ2_0.")
+                    "(requantizing from a 1-bit/ternary type is disabled in the PrismML fork, and "
+                    "gguf-py has no PTQ1_0/PQ2_0 reader either). Train from a higher-precision file "
+                    "of this model (F16/Q8_0/Q6_K…) or its safetensors repo instead — the result "
+                    "still requantizes back to PTQ1_0/PQ2_0.")
             raise RuntimeError(f"Dequantization failed (exit {rc}); see the log above")
-        py = await self._python(ctx)
-        gguf_py_dir = str(Path(script).parent / "gguf-py")
-        out_dir = job_dir / "hf-model"
-        conv_spec = {"kind": "gguf_to_hf", "gguf_path": str(f16), "output_dir": str(out_dir),
-                     "gguf_py_dir": gguf_py_dir}
-        spec_file = job_dir / "dequantize-spec.json"
-        spec_file.write_text(json.dumps(conv_spec))
-        rc = await run_cmd([py, "-m", "kaggleui.train.worker", str(spec_file)],
-                           env=ctx.env({"PYTHONPATH": worker_pythonpath(ctx)}), on_line=ctx.log)
+        ok = await convert(str(f16))
         f16.unlink(missing_ok=True)
-        if rc != 0:
+        if not ok:
             raise RuntimeError("GGUF→HF conversion failed (see log). Supported: llama/qwen-family "
                                "architectures with BPE tokenizers.")
         self._on_line(job["id"], f"Converted GGUF weights to {out_dir} for training")

@@ -14,6 +14,54 @@ from kaggleui.server.state import AppState
 from kaggleui.train.estimate import estimate_training, parse_params_b
 
 
+def test_dataset_rows_parsers():
+    from kaggleui.train.estimate import _rows_from_carddata, _rows_from_parquet
+
+    # Real /parquet shape: {config: {split: [urls]}} — no counts at all.
+    assert _rows_from_parquet({"default": {"train": ["u1", "u2"]}}, "train") is None
+    # List-of-shards shape (when the server provides counts).
+    assert _rows_from_parquet([{"split": "train", "num_rows": 100}, {"split": "train", "num_rows": 23},
+                               {"split": "test", "num_rows": 5}], "train") == 123
+    # cardData fallback shape.
+    card = {"cardData": {"dataset_info": [{"splits": {"train": {"num_examples": 10000}}}]}}
+    assert _rows_from_carddata(card, "train") == 10000
+    assert _rows_from_carddata(card, "test") is None
+
+
+def test_tensor_to_numpy_exact_quantized_values():
+    np = pytest.importorskip("numpy")
+
+    from kaggleui.train.worker import tensor_to_numpy
+
+    class FakeType:
+        def __init__(self, name):
+            self.name = name
+
+    class FakeTensor:
+        def __init__(self, name, data, shape):
+            self.tensor_type = FakeType(name)
+            self.data = data
+            self.shape = shape
+
+    # Passthrough for float tensors.
+    t = FakeTensor("F16", np.array([[1, 2], [3, 4]], dtype=np.float16), (2, 2))
+    assert tensor_to_numpy(t).tolist() == [[1, 2], [3, 4]]
+    # Quantized tensors go through the dequantize function with the exact type object.
+    seen = {}
+
+    def fake_dequant(data, qtype):
+        seen["type"] = qtype.name
+        return data.astype(np.float32) * 2
+
+    t = FakeTensor("Q8_0", np.array([1, 2, 3, 4], dtype=np.uint8), (2, 2))
+    out = tensor_to_numpy(t, fake_dequant)
+    assert seen["type"] == "Q8_0"
+    assert out.reshape(2, 2).tolist() == [[2, 4], [6, 8]]
+    # Unsupported type without a dequantizer: clear marker for the fallback path.
+    with pytest.raises(RuntimeError, match="UNSUPPORTED_TENSOR_TYPE:PTQ1_0"):
+        tensor_to_numpy(FakeTensor("PTQ1_0", np.array([1], dtype=np.uint8), (1,)))
+
+
 def test_estimate_scales_with_epochs_and_rows():
     one = estimate_training(params_b=7, rows=1000, epochs=1, method="qlora")
     many = estimate_training(params_b=7, rows=1000, epochs=3, method="qlora")

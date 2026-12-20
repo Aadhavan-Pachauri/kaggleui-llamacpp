@@ -153,6 +153,7 @@ export interface TrainEstimate {
   free_ram_gb: number;
   fits: boolean;
   ram_fits: boolean;
+  backend_note?: string;
   assumptions: string;
 }
 

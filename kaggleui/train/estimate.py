@@ -80,22 +80,46 @@ def estimate_training(*, params_b: float, rows: int, epochs: float = 1.0, seq_le
     }
 
 
+def _rows_from_parquet(payload, split: str) -> int | None:
+    """Row count from a datasets-server /parquet payload (list-of-shards shape, when present)."""
+    if not isinstance(payload, list):
+        return None
+    total = 0
+    found = False
+    for item in payload:
+        if isinstance(item, dict) and item.get("split") == split and isinstance(item.get("num_rows"), int):
+            total += item["num_rows"]
+            found = True
+    return total if found else None
+
+
+def _rows_from_carddata(payload: dict, split: str) -> int | None:
+    """Row count from a dataset's cardData.dataset_info splits (the /parquet shape has none)."""
+    total = 0
+    found = False
+    for cfg in ((payload or {}).get("cardData") or {}).get("dataset_info") or []:
+        info = (cfg.get("splits") or {}).get(split)
+        if isinstance(info, dict) and isinstance(info.get("num_examples"), int):
+            total += info["num_examples"]
+            found = True
+    return total if found else None
+
+
 async def fetch_dataset_rows(dataset_id: str, split: str = "train") -> int | None:
-    """Best-effort row count from the Hugging Face datasets server (parquet metadata)."""
+    """Best-effort row count: datasets-server parquet metadata, then cardData dataset_info."""
     try:
         async with httpx.AsyncClient(timeout=20) as c:
             r = await c.get(f"https://huggingface.co/api/datasets/{dataset_id}/parquet")
-            if r.status_code != 200:
-                return None
-            total = 0
-            found = False
-            for item in r.json() or []:
-                if item.get("split") == split and isinstance(item.get("num_rows"), int):
-                    total += item["num_rows"]
-                    found = True
-            return total if found else None
-    except (httpx.HTTPError, ValueError):
+            if r.status_code == 200:
+                rows = _rows_from_parquet(r.json(), split)
+                if rows is not None:
+                    return rows
+            r = await c.get(f"https://huggingface.co/api/datasets/{dataset_id}", params={"full": "true"})
+            if r.status_code == 200:
+                return _rows_from_carddata(r.json(), split)
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
         return None
+    return None
 
 
 async def fetch_model_params_b(model_id: str) -> float | None:

@@ -492,9 +492,11 @@ def create_app(state: AppState) -> FastAPI:
         result = estimate_training(
             params_b=float(params_b), rows=int(rows), epochs=float(body.get("epochs") or 1),
             seq_len=int(body.get("seq_len") or 2048), avg_tokens=body.get("avg_tokens"),
-            method=str(body.get("method") or "lora"),
+            method="full" if body.get("backend") == "llama" else str(body.get("method") or "lora"),
             gpus=max(1, len(snap.gpus)), gpu_name=(gpu.name if gpu else snap.accelerator_label),
             batch_size=int(body.get("batch_size") or 1), grad_accum=int(body.get("grad_accum") or 1))
+        if body.get("backend") == "llama":
+            result["backend_note"] = "llama.cpp native full fine-tune estimate (weights + optimizer live in RAM)"
         result.update({"rows_source": rows_source, "free_vram_gb": round(free_gb, 1),
                        "free_ram_gb": round(snap.ram_available / 1e9, 1),
                        "fits": bool(free_gb and result["est_vram_gb"] <= free_gb),
