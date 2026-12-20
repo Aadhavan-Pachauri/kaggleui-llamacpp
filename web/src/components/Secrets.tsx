@@ -19,6 +19,12 @@ const INFO: Record<string, { label: string; help: string; link?: string; placeho
   CF_TUNNEL_TOKEN: { label: "Cloudflare tunnel token", help: "For a named tunnel on your own domain." },
   CF_TUNNEL_HOSTNAME: { label: "Cloudflare tunnel hostname", help: "The public hostname routed to http://localhost:8890.", placeholder: "ai.example.com" },
   KAGGLEUI_NOTIFY_URL: { label: "Notification URL", help: "An ntfy.sh topic URL or Discord webhook. Gets the link when KaggleUI starts.", placeholder: "https://ntfy.sh/your-topic" },
+  KAGGLE_API_TOKEN: { label: "Kaggle API token", help: "For publishing backups to your Kaggle Datasets (Stop & save / dataset backup). kaggle.com → Settings → API → Create New Token. Restore reads need no token inside Kaggle.", link: "https://www.kaggle.com/settings/api" },
+  KAGGLEUI_S3_ENDPOINT: { label: "S3 endpoint URL", help: "For the S3-compatible backup target (Wasabi, Hetzner, R2, MinIO…), e.g. https://s3.wasabisys.com or https://<account>.r2.cloudflarestorage.com.", placeholder: "https://s3.wasabisys.com" },
+  KAGGLEUI_S3_BUCKET: { label: "S3 bucket", help: "Bucket that receives app.zip + models.zip backups.", placeholder: "kaggleui-backup" },
+  KAGGLEUI_S3_ACCESS_KEY: { label: "S3 access key ID", help: "Key ID for the bucket above. This is the storage provider's key — not your KaggleUI API key." },
+  KAGGLEUI_S3_SECRET_KEY: { label: "S3 secret access key", help: "Secret for the S3 access key above." },
+  KAGGLEUI_S3_REGION: { label: "S3 region", help: "Signing region: auto for Cloudflare R2, us-east-1 for Wasabi/AWS default. Empty = auto-detected from the endpoint.", placeholder: "auto / us-east-1" },
 };
 
 const SOURCE_LABEL: Record<string, string> = { kaggle: "From Kaggle secret", kaggleui: "Set in KaggleUI", env: "From environment" };

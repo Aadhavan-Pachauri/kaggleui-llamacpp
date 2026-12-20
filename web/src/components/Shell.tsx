@@ -1,4 +1,4 @@
-import { Boxes, Braces, Gauge, GraduationCap, KeyRound, LayoutGrid, LogOut, MessageSquare, Moon, Plus, Search, Server, Snowflake, Sun, Download, CornerDownLeft } from "lucide-react";
+import { Boxes, Braces, Gauge, GraduationCap, KeyRound, LayoutGrid, LogOut, MessageSquare, Moon, Plus, Power, Search, Server, Snowflake, Sun, Download, CornerDownLeft } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 
@@ -8,7 +8,7 @@ import { useLive } from "../lib/live";
 import { useTheme } from "../lib/theme";
 import { CommunityLinks } from "./CommunityLinks";
 import { UpdateNotice } from "./Updates";
-import { Button, Input } from "./ui";
+import { Button, Input, Toggle } from "./ui";
 
 const NAV = [
   { to: "/", label: "Overview", icon: LayoutGrid, end: true },
@@ -160,6 +160,58 @@ export function Shell({ children }: { children: ReactNode }) {
   const [suspendErr, setSuspendErr] = useState("");
   const [backupSystem, setBackupSystem] = useState("");
   const [backupModels, setBackupModels] = useState("");
+  const [stopOpen, setStopOpen] = useState(false);
+  const [stopSystem, setStopSystem] = useState(() => {
+    try { return (JSON.parse(localStorage.getItem("kaggleui-backup-datasets") ?? "{}") as { system?: string }).system ?? ""; } catch { return ""; }
+  });
+  const [stopModels, setStopModels] = useState(() => {
+    try { return (JSON.parse(localStorage.getItem("kaggleui-backup-datasets") ?? "{}") as { models?: string }).models ?? ""; } catch { return ""; }
+  });
+  const [stopS3, setStopS3] = useState(false);
+  const [stopSubmitted, setStopSubmitted] = useState(false);
+  const [stopDone, setStopDone] = useState(false);
+  const [stopErr, setStopErr] = useState("");
+
+  useEffect(() => {
+    if (!stopOpen) return;
+    let alive = true;
+    const poll = async () => {
+      try {
+        const s = await api.suspendBackupStatus();
+        if (!alive) return;
+        setBackup(s);
+        if (s.state === "done") window.setTimeout(() => { if (alive) setStopDone(true); }, 1200);
+      } catch {
+        if (alive && stopSubmitted) setStopDone(true);
+      }
+    };
+    poll();
+    const timer = window.setInterval(poll, 2000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [stopOpen, stopSubmitted]);
+
+  async function doStop(localOnly: boolean) {
+    setStopErr("");
+    setStopSubmitted(true);
+    try {
+      const saved = JSON.stringify({ system: stopSystem.trim(), models: stopModels.trim() });
+      try { localStorage.setItem("kaggleui-backup-datasets", saved); } catch { /* storage unavailable */ }
+      if (localOnly) {
+        await api.stopAndSave({ local_only: true });
+        window.setTimeout(() => setStopDone(true), 2500);
+        return;
+      }
+      const res = await api.stopAndSave({
+        system_dataset: stopSystem.trim() || undefined,
+        models_dataset: stopModels.trim() || undefined,
+        s3: stopS3,
+      });
+      setBackup(res as unknown as Awaited<ReturnType<typeof api.suspendBackupStatus>>);
+    } catch (e) {
+      setStopSubmitted(false);
+      setStopErr(e instanceof Error ? e.message : "Stop & save failed to start");
+    }
+  }
   const [backup, setBackup] = useState<Awaited<ReturnType<typeof api.suspendBackupStatus>> | null>(null);
   const { overview, refresh } = useLive();
   const location = useLocation();
@@ -248,6 +300,9 @@ export function Shell({ children }: { children: ReactNode }) {
             <button onClick={() => api.logout().then(() => window.location.assign("/login"))} className="toolbar-icon hidden sm:inline-grid" aria-label="Sign out">
               <LogOut className="size-4" />
             </button>
+            <button onClick={() => setStopOpen(true)} className="toolbar-icon hidden sm:inline-grid !text-worst" aria-label="Stop & save everything" title="Stop & save everything, then turn off the notebook">
+              <Power className="size-4" />
+            </button>
             <button onClick={() => setSuspendOpen(true)} className="toolbar-icon hidden sm:inline-grid" aria-label="Suspend session (freeze a restorable snapshot)" title="Suspend: freeze a restorable snapshot">
               <Snowflake className="size-4" />
             </button>
@@ -278,6 +333,76 @@ export function Shell({ children }: { children: ReactNode }) {
         <CommunityLinks />
       </footer>
       <QuickJump open={jump} close={() => setJump(false)} />
+      {stopOpen && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" onClick={() => { if (!stopSubmitted) setStopOpen(false); }}>
+          <div className="w-full max-w-md rounded-2xl border border-line bg-panel p-5 shadow-xl" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Stop and save everything">
+            <div className="flex items-center gap-2">
+              <Power className="size-5 text-worst" />
+              <h2 className="text-[16px] font-semibold">Stop &amp; save everything</h2>
+            </div>
+            {stopDone ? (
+              <div className="mt-3">
+                <p className="rounded-xl border border-signal/40 bg-signal-soft px-4 py-3 text-[13.5px] text-fg">
+                  Everything is saved and the server has stopped. <b>Turn off the notebook now.</b>
+                </p>
+                <p className="mt-3 text-[13px] text-fg-2">
+                  Next time — same or new notebook — run one command and it all comes back:
+                </p>
+                <p className="mt-1 rounded-lg bg-panel-3 px-3 py-2 font-mono text-[12.5px]">
+                  {stopS3 && !stopSystem.trim() ? "bash restore.sh"
+                    : `bash restore.sh ${stopSystem.trim()} ${stopModels.trim()}`}
+                </p>
+                <div className="mt-4 flex justify-end">
+                  <Button size="sm" variant="primary" onClick={() => setStopOpen(false)}>Done</Button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <p className="mt-2 text-[13px] leading-relaxed text-fg-2">
+                  Saves a full snapshot (settings, deployments, training + checkpoints, compiled engines),
+                  uploads it to your backup storage with a live progress bar, <b>then stops this server</b>.
+                  After that, just turn the notebook off. Next start: one <code className="font-mono">bash restore.sh</code> command.
+                </p>
+                <div className="mt-3 grid gap-2">
+                  <Input value={stopSystem} onChange={(e) => setStopSystem(e.target.value)}
+                    placeholder="your-kaggle-username/kaggleui-system" className="font-mono" />
+                  <Input value={stopModels} onChange={(e) => setStopModels(e.target.value)}
+                    placeholder="your-kaggle-username/kaggleui-models" className="font-mono" />
+                  <Toggle checked={stopS3} onChange={setStopS3}
+                    label={<span className="text-[12px] font-normal">Also upload to S3-compatible storage (keys in Access &amp; API → Keys &amp; tokens)</span>} />
+                </div>
+                {stopSubmitted && backup && (
+                  <div className="mt-3">
+                    <div className="h-2 overflow-hidden rounded-full bg-panel-3">
+                      <div className={cx("h-full rounded-full transition-all", backup.state === "failed" ? "bg-worst" : "bg-signal")}
+                        style={{ width: `${backup.state === "done" ? 100 : backup.phase === "uploading models" || backup.phase === "uploading s3" ? 85 : backup.phase === "uploading system" ? 65 : backup.phase === "zipping" ? 45 : backup.phase === "fingerprints" ? 25 : 12}%` }} />
+                    </div>
+                    <p className="mt-1 text-[12px] text-fg-2">
+                      {backup.state}{backup.phase ? ` · ${backup.phase}` : ""}{backup.message ? ` · ${backup.message}` : ""}
+                    </p>
+                    {backup.logs?.length > 0 && (
+                      <pre className="mt-1 max-h-28 overflow-auto rounded-lg bg-panel-3 p-2 font-mono text-[10.5px] leading-relaxed text-fg-2">
+                        {backup.logs.slice(-10).join("\n")}
+                      </pre>
+                    )}
+                  </div>
+                )}
+                {stopErr && <p className="mt-3 text-[13px] text-worst">{stopErr}</p>}
+                <div className="mt-4 flex flex-wrap justify-end gap-2">
+                  <Button size="sm" variant="ghost" onClick={() => setStopOpen(false)} disabled={stopSubmitted}>Cancel</Button>
+                  <Button size="sm" variant="outline" onClick={() => doStop(true)} disabled={stopSubmitted}>
+                    Snapshot only &amp; stop
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => doStop(false)}
+                    disabled={stopSubmitted || (!stopS3 && !stopSystem.trim()) || (!stopS3 && !stopModels.trim())}>
+                    <Power className="size-3.5" /> Save everywhere &amp; stop
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
       {suspendOpen && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" onClick={() => setSuspendOpen(false)}>
           <div className="w-full max-w-md rounded-2xl border border-line bg-panel p-5 shadow-xl" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Suspend session">

@@ -600,10 +600,43 @@ def create_app(state: AppState) -> FastAPI:
                 raise HTTPException(400, "datasets must look like owner/name (e.g. you/kaggleui-system and you/kaggleui-models)")
         return await suspend.start_backup(state, system_dataset, models_dataset)
 
-    @app.get("/_kui/api/suspend/backup/status")
+    @app.post("/_kui/api/suspend/backup/status")
     async def suspend_backup_status(request: Request):
         require_admin(request)
         return suspend.backup_status()
+
+    @app.post("/_kui/api/stop")
+    async def stop_and_save(request: Request, body: dict = Body(...)):
+        """Save everything (snapshot + dataset/S3 backup), then stop this server.
+
+        local_only: snapshot only (written to the persistent home). Otherwise zips and uploads
+        to the chosen targets first; the server terminates only after the backup succeeds.
+        """
+        require_admin(request)
+        delay = min(30.0, max(0.05, float(body.get("delay_seconds") or 2.0)))
+        if body.get("local_only"):
+            summary = suspend.write_suspend(state)
+            asyncio.create_task(suspend.terminate_soon(delay))
+            return {"mode": "local", "stopping": True, **summary}
+        system_dataset = str(body.get("system_dataset") or "").strip() or None
+        models_dataset = str(body.get("models_dataset") or "").strip() or None
+        use_s3 = bool(body.get("s3"))
+        if use_s3 and not suspend.s3_configured():
+            raise HTTPException(400, "S3 storage is not configured — add KAGGLEUI_S3_* keys in "
+                                     "Access & API → Keys & tokens first (or run a local-only stop).")
+        if bool(system_dataset) != bool(models_dataset):
+            raise HTTPException(400, "Give both dataset handles (system + models), S3 only, or local-only.")
+        for handle in (system_dataset, models_dataset):
+            if handle and ("/" not in handle or handle.startswith("/") or handle.endswith("/")):
+                raise HTTPException(400, "datasets must look like owner/name")
+        if not use_s3 and not system_dataset:
+            raise HTTPException(400, "Choose Kaggle Datasets, S3 storage, or local-only.")
+
+        def _done() -> None:
+            asyncio.create_task(suspend.terminate_soon(delay))
+
+        status = await suspend.start_backup(state, system_dataset, models_dataset, s3=use_s3, on_done=_done)
+        return {"mode": "backup", "stopping": True, **status}
 
     @app.get("/_kui/api/preset")
     async def preset(request: Request):

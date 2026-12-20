@@ -1,24 +1,14 @@
 #!/usr/bin/env bash
-# KaggleUI one-command restore from two Kaggle Datasets (system + models):
-#   bash restore.sh <owner>/kaggleui-system <owner>/kaggleui-models
-# Order: app state first (foreground) → KaggleUI starts (restores the suspended session)
-# → models.zip unzips in the BACKGROUND; resumed training waits for the done-marker.
-# Datasets mounted at /kaggle/input are used directly (automatic auth, no download);
-# otherwise both are downloaded with kagglehub.
+# KaggleUI one-command restore. Two modes:
+#   1) S3-compatible backup (env KAGGLEUI_S3_* set, e.g. from Kaggle Secrets):
+#        bash restore.sh            -> delegates to restore.py (download, unzip, run)
+#   2) Kaggle Datasets backup:
+#        bash restore.sh <owner>/kaggleui-system <owner>/kaggleui-models
+# Order: app state first -> KaggleUI starts (restores the suspended session) ->
+# models.zip unzips in the BACKGROUND; resumed training waits for the done-marker.
 set -e
-SYSTEM_DS="${1:-$KAGGLEUI_SYSTEM_DATASET}"
-MODELS_DS="${2:-$KAGGLEUI_MODELS_DATASET}"
-if [ -z "$SYSTEM_DS" ]; then
-  echo "usage: bash restore.sh <owner>/kaggleui-system <owner>/kaggleui-models" >&2
-  exit 1
-fi
-if [ -z "$MODELS_DS" ]; then
-  case "$SYSTEM_DS" in
-    *-system) MODELS_DS="${SYSTEM_DS%-system}-models" ;;
-    *) MODELS_DS="${SYSTEM_DS}-models" ;;
-  esac
-fi
 export KAGGLEUI_PERSIST=1
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -d /kaggle/working ]; then
   HOME_DIR="${KAGGLEUI_HOME:-/kaggle/working/kaggleui}"
   REPO_DIR="${KAGGLEUI_REPO:-/kaggle/working/kaggleui-llamacpp}"
@@ -27,6 +17,52 @@ else
   HOME_DIR="${KAGGLEUI_HOME:-$HOME/.kaggleui}"
   REPO_DIR="${KAGGLEUI_REPO:-$HOME/kaggleui-llamacpp}"
   BACKUP_DIR="${KAGGLEUI_BACKUP_DIR:-$HOME/.kaggleui-backup}"
+fi
+# Inside Kaggle, pull backup keys from Kaggle Secrets when not already in the environment.
+if [ -z "${KAGGLEUI_S3_BUCKET:-}" ] && [ -d /kaggle/input ]; then
+  eval "$(python3 - <<'PYEOF' 2>/dev/null || true
+try:
+    from kaggle_secrets import UserSecretsClient
+    import shlex
+    c = UserSecretsClient()
+    for n in ("KAGGLEUI_S3_ENDPOINT","KAGGLEUI_S3_BUCKET","KAGGLEUI_S3_ACCESS_KEY",
+              "KAGGLEUI_S3_SECRET_KEY","KAGGLEUI_S3_REGION","KAGGLEUI_S3_PREFIX"):
+        try:
+            v = c.get_secret(n)
+        except Exception:
+            v = None
+        if v:
+            print(f"export {n}={shlex.quote(v)}")
+except Exception:
+    pass
+PYEOF
+)"
+fi
+# Ensure the KaggleUI code is present (restore.py lives there).
+if [ ! -f "$REPO_DIR/pyproject.toml" ]; then
+  echo "[restore.sh] Cloning KaggleUI into $REPO_DIR"
+  git clone https://github.com/Aadhavan-Pachauri/kaggleui-llamacpp.git "$REPO_DIR"
+else
+  cd "$REPO_DIR" && (git pull --ff-only || true)
+fi
+# Mode 1: S3-compatible backup.
+if [ -n "${KAGGLEUI_S3_BUCKET:-}" ] && [ -n "${KAGGLEUI_S3_ACCESS_KEY:-}" ]; then
+  echo "[restore.sh] S3 backup detected (bucket $KAGGLEUI_S3_BUCKET) — delegating to restore.py"
+  exec python3 "$REPO_DIR/restore.py"
+fi
+# Mode 2: two Kaggle Datasets (mounted preferred, kagglehub download fallback).
+SYSTEM_DS="${1:-$KAGGLEUI_SYSTEM_DATASET}"
+MODELS_DS="${2:-$KAGGLEUI_MODELS_DATASET}"
+if [ -z "$SYSTEM_DS" ]; then
+  echo "usage: bash restore.sh <owner>/kaggleui-system <owner>/kaggleui-models" >&2
+  echo "   or set KAGGLEUI_S3_* env (S3-compatible backup) and run: bash restore.sh" >&2
+  exit 1
+fi
+if [ -z "$MODELS_DS" ]; then
+  case "$SYSTEM_DS" in
+    *-system) MODELS_DS="${SYSTEM_DS%-system}-models" ;;
+    *) MODELS_DS="${SYSTEM_DS}-models" ;;
+  esac
 fi
 extract() { # extract <zip> <dest>
   if command -v unzip >/dev/null 2>&1; then unzip -o -q "$1" -d "$2";
@@ -84,13 +120,6 @@ if [ -n "$MOD_ZIP" ] && [ -f "$MOD_ZIP" ]; then
   ) > "$HOME_DIR/models-restore.log" 2>&1 &
 else
   mkdir -p "$HOME_DIR/models" && touch "$HOME_DIR/models/.restore-done"
-fi
-# Ensure the KaggleUI code is present, then launch (restores the suspended session).
-if [ ! -f "$REPO_DIR/pyproject.toml" ]; then
-  echo "[restore.sh] Cloning KaggleUI into $REPO_DIR"
-  git clone https://github.com/Aadhavan-Pachauri/kaggleui-llamacpp.git "$REPO_DIR"
-else
-  cd "$REPO_DIR" && (git pull --ff-only || true)
 fi
 cd "$REPO_DIR"
 pip install -q -e .

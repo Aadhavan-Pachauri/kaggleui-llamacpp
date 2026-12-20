@@ -148,8 +148,10 @@ export const api = {
     "/_kui/api/suspend/resume", { method: "POST" }),
   suspendBackup: (systemDataset: string, modelsDataset: string) => request<{ state: string; phase: string | null; message: string | null; system_dataset: string | null; models_dataset: string | null; logs: string[] }>(
     "/_kui/api/suspend/backup", { method: "POST", body: json({ system_dataset: systemDataset, models_dataset: modelsDataset }) }),
-  suspendBackupStatus: () => request<{ state: string; phase: string | null; message: string | null; system_dataset: string | null; models_dataset: string | null; logs: string[] }>(
+  suspendBackupStatus: () => request<{ state: string; phase: string | null; message: string | null; system_dataset: string | null; models_dataset: string | null; s3?: boolean; logs: string[] }>(
     "/_kui/api/suspend/backup/status"),
+  stopAndSave: (body: { system_dataset?: string; models_dataset?: string; s3?: boolean; local_only?: boolean }) =>
+    request<Record<string, unknown>>("/_kui/api/stop", { method: "POST", body: json(body) }),
 };
 
 /** Calls to the public gateway from the Studio (cookie auth + studio header). */

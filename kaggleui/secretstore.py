@@ -22,11 +22,18 @@ SECRET_NAMES = (
     "KAGGLEUI_ADMIN_TOKEN",
     "KAGGLEUI_API_KEY",
     "KAGGLEUI_NOTIFY_URL",
+    "KAGGLE_API_TOKEN",
+    "KAGGLEUI_S3_ENDPOINT",
+    "KAGGLEUI_S3_BUCKET",
+    "KAGGLEUI_S3_ACCESS_KEY",
+    "KAGGLEUI_S3_SECRET_KEY",
+    "KAGGLEUI_S3_REGION",
 )
 
 # Secrets that can be set from the panel. Credentials for KaggleUI itself are managed on the Access page.
 EDITABLE = ("HF_TOKEN", "NGROK_AUTHTOKEN", "NGROK_DOMAIN", "CF_TUNNEL_TOKEN", "CF_TUNNEL_HOSTNAME",
-            "KAGGLEUI_NOTIFY_URL")
+            "KAGGLEUI_NOTIFY_URL", "KAGGLE_API_TOKEN", "KAGGLEUI_S3_ENDPOINT", "KAGGLEUI_S3_BUCKET",
+             "KAGGLEUI_S3_ACCESS_KEY", "KAGGLEUI_S3_SECRET_KEY", "KAGGLEUI_S3_REGION")
 
 # Kaggle secret labels are case-sensitive and people name them differently.
 ALIASES: dict[str, tuple[str, ...]] = {

@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import re
 import shutil
+import signal
 import sys
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import deque
 from pathlib import Path
@@ -297,8 +300,9 @@ async def resume_suspended(state: AppState) -> dict | None:
 # -- Kaggle Dataset backup: two zips (app state / models+checkpoints) ---------------------------
 
 _backup: dict = {"state": "idle", "phase": None, "message": None,
-                 "system_dataset": None, "models_dataset": None, "updated_at": None}
+                 "system_dataset": None, "models_dataset": None, "s3": False, "updated_at": None}
 _backup_logs: deque = deque(maxlen=200)
+_on_done_cb = None
 
 
 def _backup_log(line: str) -> None:
@@ -450,8 +454,124 @@ async def _upload_dataset(state: AppState, handle: str, upload_dir: str, message
     return rc == 0
 
 
-async def _run_backup(state: AppState, system_dataset: str, models_dataset: str) -> None:
-    _backup.update(state="running", system_dataset=system_dataset,
+def s3_target() -> dict | None:
+    """S3-compatible target from KAGGLEUI_S3_* env (panel secrets or Kaggle secrets)."""
+    endpoint = (os.environ.get("KAGGLEUI_S3_ENDPOINT") or "").rstrip("/")
+    bucket = os.environ.get("KAGGLEUI_S3_BUCKET") or ""
+    access = os.environ.get("KAGGLEUI_S3_ACCESS_KEY") or ""
+    secret = os.environ.get("KAGGLEUI_S3_SECRET_KEY") or ""
+    if not (endpoint and bucket and access and secret):
+        return None
+    region = os.environ.get("KAGGLEUI_S3_REGION") or ("auto" if "r2.cloudflarestorage" in endpoint else "us-east-1")
+    prefix = os.environ.get("KAGGLEUI_S3_PREFIX") or "kaggleui-backup/"
+    if not prefix.endswith("/"):
+        prefix += "/"
+    return {"endpoint": endpoint, "bucket": bucket, "access": access, "secret": secret,
+            "region": region, "prefix": prefix,
+            "style": (os.environ.get("KAGGLEUI_S3_STYLE") or "path").lower()}
+
+
+def s3_configured() -> bool:
+    return s3_target() is not None
+
+
+def _s3_url(target: dict, key: str) -> str:
+    from urllib.parse import quote, urlparse
+
+    parsed = urlparse(target["endpoint"])
+    quoted = quote(key, safe="/-_.~")
+    if target.get("style") == "virtual":
+        return f"{parsed.scheme}://{target['bucket']}.{parsed.netloc}{parsed.path.rstrip('/')}/{quoted}"
+    return f"{target['endpoint']}/{target['bucket']}/{quoted}"
+
+
+def _sigv4_headers(method: str, url: str, body_hash: str, access: str, secret: str, region: str,
+                   service: str = "s3", extra: dict | None = None, now=None) -> dict:
+    """AWS Signature Version 4 headers (stdlib only)."""
+    from datetime import datetime, timezone
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    moment = now or datetime.now(timezone.utc)
+    amzdate = moment.strftime("%Y%m%dT%H%M%SZ")
+    datestamp = amzdate[:8]
+    headers = {"host": parsed.netloc, "x-amz-content-sha256": body_hash, "x-amz-date": amzdate}
+    for k, v in (extra or {}).items():
+        headers[k.lower()] = str(v)
+    signed = sorted(headers)
+    canonical = "\n".join([
+        method.upper(), parsed.path or "/", parsed.query,
+        "".join(f"{k}:{headers[k].strip()}\n" for k in signed),
+        ";".join(signed), body_hash])
+    scope = f"{datestamp}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amzdate, scope,
+                         hashlib.sha256(canonical.encode()).hexdigest()])
+
+    def _sign(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    k_signing = _sign(_sign(_sign(_sign(("AWS4" + secret).encode(), datestamp), region), service), "aws4_request")
+    signature = hmac.new(k_signing, to_sign.encode(), hashlib.sha256).hexdigest()
+    out = {"Authorization": (f"AWS4-HMAC-SHA256 Credential={access}/{scope}, "
+                             f"SignedHeaders={';'.join(signed)}, Signature={signature}"),
+           "x-amz-date": amzdate, "x-amz-content-sha256": body_hash}
+    out.update(extra or {})
+    return out
+
+
+def _complete_multipart_xml(parts: list[tuple[int, str]]) -> str:
+    inner = "".join(f"<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>" for n, e in parts)
+    return f'<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>{inner}</CompleteMultipartUpload>'
+
+
+async def _s3_request(client, method: str, url: str, target: dict, body: bytes):
+    body_hash = hashlib.sha256(body).hexdigest()
+    headers = _sigv4_headers(method, url, body_hash, target["access"], target["secret"], target["region"])
+    return await client.request(method, url, content=body, headers=headers)
+
+
+async def _s3_upload_file(target: dict, local: Path, key: str) -> None:
+    """Upload one file to S3 (single PUT up to 64 MB parts, multipart beyond that)."""
+    import httpx
+
+    url = _s3_url(target, key)
+    size = local.stat().st_size
+    part_size = 64 * 1024 * 1024
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=None, write=None)) as client:
+        if size <= part_size:
+            r = await _s3_request(client, "PUT", url, target, local.read_bytes())
+            if r.status_code >= 300:
+                raise RuntimeError(f"S3 PUT {key} failed ({r.status_code}): {r.text[:200]}")
+            return
+        r = await _s3_request(client, "POST", url + "?uploads", target, b"")
+        if r.status_code >= 300:
+            raise RuntimeError(f"S3 create multipart {key} failed ({r.status_code}): {r.text[:200]}")
+        upload_id = ET.fromstring(r.text).findtext(".//{*}UploadId") or ""
+        parts: list[tuple[int, str]] = []
+        try:
+            with local.open("rb") as f:
+                number = 0
+                while chunk := f.read(part_size):
+                    number += 1
+                    r = await _s3_request(client, "PUT", f"{url}?partNumber={number}&uploadId={upload_id}", target, chunk)
+                    if r.status_code >= 300:
+                        raise RuntimeError(f"S3 part {number} of {key} failed ({r.status_code}): {r.text[:200]}")
+                    parts.append((number, r.headers.get("etag", "")))
+                    _backup_log(f"Uploaded part {number} of {key} ({size / 1e9:.1f} GB total)…")
+        except Exception:
+            await _s3_request(client, "DELETE", f"{url}?uploadId={upload_id}", target, b"")
+            raise
+        body = _complete_multipart_xml(parts).encode()
+        headers = _sigv4_headers("POST", f"{url}?uploadId={upload_id}", hashlib.sha256(body).hexdigest(),
+                                 target["access"], target["secret"], target["region"],
+                                 extra={"Content-Type": "application/xml"})
+        r = await client.post(f"{url}?uploadId={upload_id}", content=body, headers=headers)
+        if r.status_code >= 300:
+            raise RuntimeError(f"S3 complete multipart {key} failed ({r.status_code}): {r.text[:200]}")
+
+
+async def _run_backup(state: AppState, system_dataset: str | None, models_dataset: str | None, s3: bool) -> None:
+    _backup.update(state="running", system_dataset=system_dataset, s3=s3,
                    models_dataset=models_dataset, updated_at=time.time())
     try:
         staging_root = state.paths.home / "backup-staging"
@@ -470,30 +590,65 @@ async def _run_backup(state: AppState, system_dataset: str, models_dataset: str)
         _backup_log(f"app.zip {result['app_bytes'] / 1e6:.0f} MB ({result['app_files']} files); "
                     f"models.zip {result['models_bytes'] / 1e9:.2f} GB ({result['models_files']} files)")
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(summary["created_at"]))
-        _backup["phase"] = "uploading system"
-        if not await _upload_dataset(state, system_dataset, result["system_dir"], f"KaggleUI system backup {stamp}"):
-            raise RuntimeError(f"System dataset upload failed ({system_dataset}). Common fix: add a "
-                               "KAGGLE_API_TOKEN Kaggle Secret (kaggle.com → Settings → API) and try again.")
-        _backup["phase"] = "uploading models"
-        if not await _upload_dataset(state, models_dataset, result["models_dir"], f"KaggleUI models backup {stamp}"):
-            raise RuntimeError(f"Models dataset upload failed ({models_dataset}). The system backup did upload; "
-                               "fix auth (KAGGLE_API_TOKEN secret) and re-run — zips are kept in backup-staging/.")
+        restore_cmds: list[str] = []
+        if system_dataset and models_dataset:
+            _backup["phase"] = "uploading system"
+            if not await _upload_dataset(state, system_dataset, result["system_dir"], f"KaggleUI system backup {stamp}"):
+                raise RuntimeError(f"System dataset upload failed ({system_dataset}). Common fix: add a "
+                                   "KAGGLE_API_TOKEN Kaggle Secret (kaggle.com → Settings → API) and try again.")
+            _backup["phase"] = "uploading models"
+            if not await _upload_dataset(state, models_dataset, result["models_dir"], f"KaggleUI models backup {stamp}"):
+                raise RuntimeError(f"Models dataset upload failed ({models_dataset}). The system backup did upload; "
+                                   "fix auth (KAGGLE_API_TOKEN secret) and re-run — zips are kept in backup-staging/.")
+            restore_cmds.append(f"bash restore.sh {system_dataset} {models_dataset}")
+        if s3:
+            target = s3_target()
+            if target is None:
+                raise RuntimeError("S3 storage is not configured (KAGGLEUI_S3_* keys in Access & API → Keys & tokens).")
+            _backup["phase"] = "uploading s3"
+            for zip_name, local in (("app.zip", result["app_zip"]), ("models.zip", result["models_zip"])):
+                _backup_log(f"Uploading {zip_name} to s3://{target['bucket']}/{target['prefix']}…")
+                await _s3_upload_file(target, Path(local), target["prefix"] + zip_name)
+            manifest_local = Path(result["system_dir"]) / "backup-manifest.json"
+            await _s3_upload_file(target, manifest_local, target["prefix"] + "manifest.json")
+            restore_cmds.append("bash restore.sh  (with KAGGLEUI_S3_* env set from your secrets)")
         _backup.update(state="done", phase="done")
-        _backup_log(f"Backup complete. Restore in a fresh session with:\n  bash restore.sh {system_dataset} {models_dataset}")
+        _backup_log("Backup complete. Restore in a fresh session with one of:\n"
+                    + "\n".join(f"  {c}" for c in restore_cmds))
     except Exception as exc:  # noqa: BLE001
         _backup.update(state="failed", phase="failed")
         _backup_log(f"ERROR: {type(exc).__name__}: {exc}")
         print(f"[kaggleui] backup failed: {exc}", flush=True)
+    global _on_done_cb
+    if _backup["state"] == "done" and _on_done_cb is not None:
+        callback, _on_done_cb = _on_done_cb, None
+        try:
+            callback()
+        except Exception:  # noqa: BLE001
+            pass
 
 
-async def start_backup(state: AppState, system_dataset: str, models_dataset: str) -> dict:
+async def start_backup(state: AppState, system_dataset: str | None = None, models_dataset: str | None = None,
+                       s3: bool = False, on_done=None) -> dict:
+    global _on_done_cb
     if _backup["state"] == "running":
         return backup_status()
     _backup_logs.clear()
-    _backup.update(state="queued", phase="starting", message=None,
+    _on_done_cb = on_done
+    _backup.update(state="queued", phase="starting", message=None, s3=s3,
                    system_dataset=system_dataset, models_dataset=models_dataset, updated_at=time.time())
-    asyncio.create_task(_run_backup(state, system_dataset, models_dataset))
+    asyncio.create_task(_run_backup(state, system_dataset, models_dataset, s3))
     return backup_status()
+
+
+def _terminate() -> None:
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+async def terminate_soon(delay: float = 1.5) -> None:
+    """Stop this server process gracefully (uvicorn lifespan writes the stopped state)."""
+    await asyncio.sleep(max(0.0, delay))
+    _terminate()
 
 
 async def wait_for_models(paths, log=lambda _m: None) -> bool:

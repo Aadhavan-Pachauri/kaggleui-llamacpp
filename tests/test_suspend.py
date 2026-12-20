@@ -174,6 +174,55 @@ def test_backup_endpoint_validation(client, state):
                        json={"system_dataset": "owner/system", "models_dataset": "owner/models"}).status_code == 401
 
 
+def test_sigv4_headers_structure_and_stability():
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    h1 = suspend_mod._sigv4_headers("PUT", "https://s3.example.com/bucket/kaggleui-backup/app.zip",
+                                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                                    "AKIDEXAMPLE", "secretsecret", "us-east-1", now=now)
+    h2 = suspend_mod._sigv4_headers("PUT", "https://s3.example.com/bucket/kaggleui-backup/app.zip",
+                                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                                    "AKIDEXAMPLE", "secretsecret", "us-east-1", now=now)
+    assert h1 == h2  # deterministic
+    auth = h1["Authorization"]
+    assert auth.startswith("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260102/us-east-1/s3/aws4_request")
+    assert "SignedHeaders=host;x-amz-content-sha256;x-amz-date" in auth
+    assert len(auth.rsplit("Signature=", 1)[1]) == 64
+    other = suspend_mod._sigv4_headers("PUT", "https://s3.example.com/bucket/kaggleui-backup/app.zip",
+                                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                                        "AKIDEXAMPLE", "different-secret", "us-east-1", now=now)
+    assert other["Authorization"] != auth
+
+
+def test_complete_multipart_xml():
+    xml = suspend_mod._complete_multipart_xml([(1, '"etag1"'), (2, '"etag2"')])
+    assert "<PartNumber>1</PartNumber><ETag>\"etag1\"</ETag>" in xml
+    assert xml.startswith('<?xml version="1.0" encoding="UTF-8"?>')
+
+
+def test_stop_local_only_snapshots_and_terminates(client, state, monkeypatch):
+    calls: list[bool] = []
+    monkeypatch.setattr(suspend_mod, "_terminate", lambda: calls.append(True))
+    r = client.post("/_kui/api/stop", headers=_admin(state),
+                    json={"local_only": True, "delay_seconds": 0.1})
+    assert r.status_code == 200, r.text
+    assert r.json()["mode"] == "local"
+    assert (state.paths.home / "suspend.json").exists()
+    deadline = time.time() + 5
+    while time.time() < deadline and not calls:
+        time.sleep(0.1)
+    assert calls, "server should have been asked to terminate after saving"
+
+
+def test_stop_s3_not_configured_is_400(client, state, monkeypatch):
+    for name in ("KAGGLEUI_S3_ENDPOINT", "KAGGLEUI_S3_BUCKET", "KAGGLEUI_S3_ACCESS_KEY", "KAGGLEUI_S3_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    r = client.post("/_kui/api/stop", headers=_admin(state), json={"s3": True})
+    assert r.status_code == 400
+    assert "S3" in r.json()["detail"]
+
+
 def test_fingerprints_detect_stale_binaries(state):
     binary = state.paths.bin / "llama-server"
     binary.parent.mkdir(parents=True, exist_ok=True)
