@@ -174,6 +174,19 @@ def test_backup_endpoint_validation(client, state):
                        json={"system_dataset": "owner/system", "models_dataset": "owner/models"}).status_code == 401
 
 
+def test_ensure_kaggle_json_from_legacy_pair(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("KAGGLE_USERNAME", "someuser")
+    monkeypatch.setenv("KAGGLE_KEY", "legacysecret")
+    suspend_mod._ensure_kaggle_json()
+    written = json.loads((tmp_path / ".kaggle" / "kaggle.json").read_text())
+    assert written == {"username": "someuser", "key": "legacysecret"}
+    # Second call must not overwrite an existing file.
+    (tmp_path / ".kaggle" / "kaggle.json").write_text("{}")
+    suspend_mod._ensure_kaggle_json()
+    assert json.loads((tmp_path / ".kaggle" / "kaggle.json").read_text()) == {}
+
+
 def test_sigv4_headers_structure_and_stability():
     from datetime import datetime, timezone
 

@@ -426,9 +426,29 @@ def _assemble_backup(paths, staging_root: Path, system_dataset: str, models_data
     return result
 
 
+def _ensure_kaggle_json() -> None:
+    """Write ~/.kaggle/kaggle.json from KAGGLE_USERNAME/KAGGLE_KEY env (legacy pair) if missing.
+
+    The Kaggle CLI and kagglehub both accept the legacy username+key file, so users who only
+    have a legacy key (no KGAT token) can still upload dataset backups.
+    """
+    username = os.environ.get("KAGGLE_USERNAME") or ""
+    key = os.environ.get("KAGGLE_KEY") or ""
+    if not (username and key):
+        return
+    path = Path.home() / ".kaggle" / "kaggle.json"
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"username": username, "key": key}))
+    path.chmod(0o600)
+
+
 async def _upload_dataset(state: AppState, handle: str, upload_dir: str, message: str) -> bool:
     """Publish a new version of a Kaggle Dataset keeping only the latest (-d). CLI first, kagglehub fallback."""
     from .proc import run_cmd
+
+    _ensure_kaggle_json()
 
     if shutil.which("kaggle") is None:
         _backup_log("Installing the Kaggle CLI…")
