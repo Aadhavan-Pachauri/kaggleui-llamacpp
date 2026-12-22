@@ -51,6 +51,12 @@ def create_app(state: AppState) -> FastAPI:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            handoff = take_handoff(state.paths)
+            if not handoff:
+                try:  # freeze a snapshot so the next launch restores this session (even after a hard kill, see autosave)
+                    suspend.write_suspend(state)
+                except Exception:
+                    pass
             await state.imports.close()
             await state.manager.shutdown()
             await state.train.close()
@@ -59,7 +65,7 @@ def create_app(state: AppState) -> FastAPI:
             await OllamaServer.get().stop()  # only stops an Ollama we started ourselves
             # Update restarts explicitly request a handoff. A regular shutdown
             # closes every tunnel, including calls from older notebook helpers.
-            await state.tunnels.close_all(preserve_main=take_handoff(state.paths))
+            await state.tunnels.close_all(preserve_main=handoff)
             await state.catalog.close()
             try:
                 _write_state(state, "stopped")
@@ -795,6 +801,7 @@ def create_app(state: AppState) -> FastAPI:
 # =============================================================================================
 
 async def _metrics_loop(state: AppState) -> None:
+    autosave_left = 30  # 30 iterations x 2s: snapshot about every minute while work is active
     while True:
         await asyncio.sleep(2)
         try:
@@ -802,6 +809,18 @@ async def _metrics_loop(state: AppState) -> None:
             state.bus.publish("metrics", snap.to_dict())
         except Exception:
             pass
+        autosave_left -= 1
+        if autosave_left <= 0:
+            autosave_left = 30
+            if os.environ.get("KAGGLEUI_AUTOSAVE", "1") != "0":
+                try:
+                    active = any(d.status in ("queued", "installing", "downloading", "loading", "ready")
+                                 for d in state.manager.deployments.values()) or \
+                        any(j["status"] in ("running", "queued") for j in state.train.jobs.values())
+                    if active:  # covers hard kills (Colab disconnects, OOM) that never reach shutdown
+                        await asyncio.to_thread(suspend.write_suspend, state)
+                except Exception:
+                    pass
 
 
 def _write_state(state: AppState, status: str = "running") -> None:

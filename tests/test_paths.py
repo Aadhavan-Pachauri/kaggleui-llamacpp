@@ -53,3 +53,36 @@ def test_colab_persist_home_fallback(monkeypatch):
     # Drive not mounted in the test env: session-local /content home.
     if not Path("/content/drive/MyDrive").is_dir():
         assert str(cfg.Paths().home) == "/content/kaggleui"
+
+
+def test_drive_home_disables_hf_symlinks(monkeypatch):
+    monkeypatch.delenv("HF_HUB_DISABLE_SYMLINKS", raising=False)
+    Paths(home=Path("/content/drive/MyDrive/kaggleui")).apply_env()
+    assert __import__("os").environ.get("HF_HUB_DISABLE_SYMLINKS") == "1"
+
+
+def test_clear_suspend_removes_snapshot(tmp_path):
+    from kaggleui.launcher import _clear_suspend
+
+    home = tmp_path / "kui"
+    home.mkdir()
+    (home / "suspend.json").write_text("{}")
+    (home / "suspend.consumed").write_text("1")
+    _clear_suspend(Paths(home=home))
+    assert not (home / "suspend.json").exists()
+    assert not (home / "suspend.consumed").exists()
+
+
+def test_venv_usable_checks_python(tmp_path):
+    from kaggleui.engines.install import _venv_usable
+
+    venv = tmp_path / "v"
+    (venv / "bin").mkdir(parents=True)
+    reqs = ["torch"]
+    assert not _venv_usable(venv, reqs)  # no marker, no python
+    (venv / ".kaggleui-ready").write_text("\n".join(reqs))
+    assert not _venv_usable(venv, reqs)  # marker ok but python missing (broken FUSE venv)
+    py = venv / "bin" / "python"
+    py.write_text("x")
+    py.chmod(0o755)
+    assert _venv_usable(venv, reqs)

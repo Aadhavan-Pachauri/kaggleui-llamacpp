@@ -94,11 +94,21 @@ def _show(state: dict) -> None:
              card_text(state["url"], state["admin_token"], state.get("password"), state.get("api_key")))
 
 
+def _clear_suspend(paths: Paths) -> None:
+    """Forget any saved snapshot (explicit stop() means: do not auto-resume next launch)."""
+    for name in ("suspend.json", "suspend.consumed"):
+        try:
+            (paths.home / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def stop(home: str | None = None, *, _preserve_pid: int | None = None, _keep_tunnel: bool = False) -> bool:
     paths = Paths(home)
     st = _read_state(paths)
 
     def no_server(message: str) -> bool:
+        _clear_suspend(paths)
         # The app may have crashed while its retained tunnel is still running.
         if not _keep_tunnel and stop_saved_tunnel(paths):
             print("KaggleUI's remaining public tunnel stopped.", flush=True)
@@ -179,6 +189,7 @@ def stop(home: str | None = None, *, _preserve_pid: int | None = None, _keep_tun
         tmp.write_text(json.dumps(latest))
         os.chmod(tmp, 0o600)
         tmp.replace(paths.state_file)
+    _clear_suspend(paths)
     print("KaggleUI stopped.", flush=True)
     return True
 

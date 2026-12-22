@@ -122,6 +122,21 @@ async def ensure_uv(ctx: EngineContext) -> str:
         return uv
 
 
+def _venv_usable(venv: Path, requirements: list[str]) -> bool:
+    """True when the ready-marker matches AND the venv python actually exists/runs.
+
+    Broken venvs happen on FUSE filesystems (Google Drive) where symlinks don't survive a
+    restore; those must be recreated instead of trusted.
+    """
+    py = venv / "bin" / "python"
+    marker = venv / ".kaggleui-ready"
+    try:
+        return marker.exists() and marker.read_text() == "\n".join(requirements) \
+            and py.exists() and os.access(py, os.X_OK)
+    except OSError:
+        return False
+
+
 async def ensure_venv(ctx: EngineContext, name: str, requirements: list[str], *, python: str = "3.11",
                       system_site_packages: bool = False, label: str | None = None) -> str:
     """Create (once) an isolated venv with ``requirements``; returns its python executable."""
@@ -129,8 +144,11 @@ async def ensure_venv(ctx: EngineContext, name: str, requirements: list[str], *,
     py = venv / "bin" / "python"
     marker = venv / ".kaggleui-ready"
     async with _lock(f"venv:{name}"):
-        if marker.exists() and marker.read_text() == "\n".join(requirements):
+        if _venv_usable(venv, requirements):
             return str(py)
+        if marker.exists():
+            ctx.log(f"Removing broken {label or name} environment (marker present but python missing/unusable)")
+            shutil.rmtree(venv, ignore_errors=True)
         uv = await ensure_uv(ctx)
         ctx.progress("installing", None, f"Creating isolated environment for {label or name}")
         if not py.exists():

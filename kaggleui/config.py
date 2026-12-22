@@ -63,6 +63,9 @@ class Paths:
     def apply_env(self) -> None:
         """Point every library's cache at our models dir so workers share downloads."""
         os.environ.setdefault("HF_HOME", str(self.hf_home))
+        if str(self.hf_home).startswith("/content/drive"):
+            # Google Drive (FUSE) breaks the HF cache's blob symlinks; store real files instead.
+            os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS", "1")
         os.environ.setdefault("OLLAMA_MODELS", str(self.ollama_models))
         os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
