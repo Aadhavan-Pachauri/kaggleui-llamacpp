@@ -12,6 +12,8 @@ if [ -f "$SCRIPT_DIR/pyproject.toml" ]; then
   REPO_DIR="$SCRIPT_DIR"
 elif [ -d /storage ] && [ -d /notebooks ]; then
   REPO_DIR="${KAGGLEUI_REPO:-/storage/kaggleui-llamacpp}"
+elif [ -d /content/drive/MyDrive ]; then
+  REPO_DIR="${KAGGLEUI_REPO:-/content/kaggleui-llamacpp}"
 elif [ -d /kaggle/working ]; then
   REPO_DIR="${KAGGLEUI_REPO:-/kaggle/working/kaggleui-llamacpp}"
 else

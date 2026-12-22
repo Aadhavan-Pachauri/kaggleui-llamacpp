@@ -35,6 +35,10 @@ class Paths:
                 default = "/kaggle/working/kaggleui"
             elif ON_PAPERSPACE:
                 default = "/storage/kaggleui"  # Paperspace persistent volume
+            elif ON_COLAB:
+                # Google Drive (when mounted) survives Colab runtime recycling; /content does not.
+                default = ("/content/drive/MyDrive/kaggleui"
+                           if Path("/content/drive/MyDrive").is_dir() else "/content/kaggleui")
             else:
                 default = str(Path.cwd() / ".kaggleui")
         self.home = Path(home or default or "/tmp/kaggleui")

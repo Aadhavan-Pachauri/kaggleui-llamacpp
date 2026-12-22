@@ -13,6 +13,10 @@ if [ -d /storage ] && [ -d /notebooks ]; then
   HOME_DIR="${KAGGLEUI_HOME:-/storage/kaggleui}"
   REPO_DIR="${KAGGLEUI_REPO:-/storage/kaggleui-llamacpp}"
   BACKUP_DIR="${KAGGLEUI_BACKUP_DIR:-/storage/backup}"
+elif [ -d /content/drive/MyDrive ]; then
+  HOME_DIR="${KAGGLEUI_HOME:-/content/drive/MyDrive/kaggleui}"
+  REPO_DIR="${KAGGLEUI_REPO:-/content/kaggleui-llamacpp}"
+  BACKUP_DIR="${KAGGLEUI_BACKUP_DIR:-/content/backup}"
 elif [ -d /kaggle/working ]; then
   HOME_DIR="${KAGGLEUI_HOME:-/kaggle/working/kaggleui}"
   REPO_DIR="${KAGGLEUI_REPO:-/kaggle/working/kaggleui-llamacpp}"

@@ -126,6 +126,9 @@ export KAGGLEUI_PERSIST=1
 if [ -d /storage ] && [ -d /notebooks ]; then
   HOME_DIR="${{KAGGLEUI_HOME:-/storage/kaggleui}}"
   REPO_DIR="${{KAGGLEUI_REPO:-/storage/kaggleui-llamacpp}}"
+elif [ -d /content/drive/MyDrive ]; then
+  HOME_DIR="${{KAGGLEUI_HOME:-/content/drive/MyDrive/kaggleui}}"
+  REPO_DIR="${{KAGGLEUI_REPO:-/content/kaggleui-llamacpp}}"
 elif [ -d /kaggle/working ]; then
   HOME_DIR="${{KAGGLEUI_HOME:-/kaggle/working/kaggleui}}"
   REPO_DIR="${{KAGGLEUI_REPO:-/kaggle/working/kaggleui-llamacpp}}"

@@ -83,6 +83,16 @@ These new audio adapters are **experimental and have not been verified with real
 - **Stop button** (top bar ⏻): saves everything with a live progress bar (snapshot → zip → upload), then stops the server itself — turn the notebook off. Next session (same or new notebook) one command restores it all: `bash restore.sh` when S3 env keys are present, or `bash restore.sh <you>/kaggleui-system <you>/kaggleui-models` for Kaggle Datasets.
   **Which key is for what:** KaggleUI API key = external apps calling your models (`/v1`) only, unrelated to backups · `KAGGLE_API_TOKEN` = publishing Kaggle Dataset backups · `KAGGLEUI_S3_*` (endpoint/bucket/access/secret/region) = your S3-compatible backup storage · `CF_TUNNEL_TOKEN` = Cloudflare Zero Trust tunnel hostname only · `HF_TOKEN` = gated Hugging Face models. Reading mounted Kaggle Datasets needs no key; S3 restore reads the same `KAGGLEUI_S3_*` names from Kaggle Secrets automatically.
 
+## Run it on Google Colab
+
+One-liner cell (works on a totally fresh runtime; persistence auto-resolves — Google Drive when mounted, else `/content`):
+
+```python
+!git clone -q https://github.com/Aadhavan-Pachauri/kaggleui-llamacpp.git && cd kaggleui-llamacpp && pip install -q -e . ninja && KAGGLEUI_PERSIST=1 python3 -c "import kaggleui; kaggleui.launch()"
+```
+
+Notes for Colab: mount Drive first (`from google.colab import drive; drive.mount('/content/drive')`) and KaggleUI's persistent home becomes `/content/drive/MyDrive/kaggleui` (models/state survive runtime resets; venvs/builds on Drive are slower than local disk, which is the trade-off). Without Drive, everything is session-local — use **Stop & save** to a Kaggle Dataset/S3 and `bash restore.sh` next time (Colab has internet, so dataset downloads and Cloudflare tunnels work the same). Free Colab T4 (16 GB) runs models normally; smaller GPUs get the same single-model + layer-cap treatment as the 8 GB mode.
+
 ## Run it on Paperspace Gradient
 
 Paperspace works with the same one-cell flow. Persistent storage is `/storage`, so with persistence on everything (models, venvs, compiled engines) survives machine restarts — no re-downloads or rebuilds:

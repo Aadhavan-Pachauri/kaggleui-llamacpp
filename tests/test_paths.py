@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from kaggleui.config import Paths
 
 
@@ -38,3 +40,16 @@ def test_paperspace_persist_home(monkeypatch):
     monkeypatch.delenv("KAGGLEUI_HOME", raising=False)
     monkeypatch.setenv("KAGGLEUI_PERSIST", "1")
     assert str(cfg.Paths().home) == "/storage/kaggleui"
+
+
+def test_colab_persist_home_fallback(monkeypatch):
+    import kaggleui.config as cfg
+
+    monkeypatch.setattr(cfg, "ON_COLAB", True)
+    monkeypatch.setattr(cfg, "ON_KAGGLE", False)
+    monkeypatch.setattr(cfg, "ON_PAPERSPACE", False)
+    monkeypatch.delenv("KAGGLEUI_HOME", raising=False)
+    monkeypatch.setenv("KAGGLEUI_PERSIST", "1")
+    # Drive not mounted in the test env: session-local /content home.
+    if not Path("/content/drive/MyDrive").is_dir():
+        assert str(cfg.Paths().home) == "/content/kaggleui"
