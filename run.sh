@@ -10,6 +10,8 @@ export KAGGLEUI_PERSIST=1
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$SCRIPT_DIR/pyproject.toml" ]; then
   REPO_DIR="$SCRIPT_DIR"
+elif [ -d /storage ] && [ -d /notebooks ]; then
+  REPO_DIR="${KAGGLEUI_REPO:-/storage/kaggleui-llamacpp}"
 elif [ -d /kaggle/working ]; then
   REPO_DIR="${KAGGLEUI_REPO:-/kaggle/working/kaggleui-llamacpp}"
 else

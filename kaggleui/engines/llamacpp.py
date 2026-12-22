@@ -119,6 +119,9 @@ async def _install_upstream(ctx: EngineContext, client: httpx.AsyncClient) -> st
             return exe
         raise DeployError("llama.cpp isn't installed. Run `brew install llama.cpp`, or set "
                           "KAGGLEUI_LLAMACPP_SERVER to a llama-server binary.")
+    if (ctx.hw.min_sm or 0) and (ctx.hw.min_sm or 0) < 75:
+        # Prebuilt CUDA binaries no longer ship sm<75 (Pascal, e.g. P4000/P100) kernels; build for this GPU.
+        return await _build_from_source(ctx, UPSTREAM_REPO, "llama.cpp")
     try:
         release = await _github_json(client, f"https://api.github.com/repos/{UPSTREAM_REPO}/releases/latest")
     except httpx.HTTPError as exc:
@@ -340,8 +343,65 @@ async def model_path(spec: DeploymentSpec, ctx: EngineContext) -> Path:
 
 # -- launch ----------------------------------------------------------------------------------
 
+def gguf_block_count(path) -> int | None:
+    """Block (layer) count from GGUF metadata — a tiny streaming header parse, no gguf-py needed."""
+    import struct
+
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    fmts = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    try:
+        with open(path, "rb") as f:
+            def read(n: int) -> bytes:
+                data = f.read(n)
+                if len(data) < n:
+                    raise struct.error("eof")
+                return data
+
+            def read_str() -> str:
+                (length,) = struct.unpack("<Q", read(8))
+                return read(length).decode("utf-8", "replace")
+
+            def skip_bytes(n: int) -> None:
+                f.seek(n, 1)
+
+            def skip_value(vtype: int):
+                if vtype == 8:  # string
+                    return read_str()
+                if vtype == 9:  # array: element type + count + elements (skipped)
+                    (etype,) = struct.unpack("<I", read(4))
+                    (count,) = struct.unpack("<Q", read(8))
+                    if etype == 8:
+                        for _ in range(count):
+                            (length,) = struct.unpack("<Q", read(8))
+                            skip_bytes(length)
+                    elif etype in sizes:
+                        skip_bytes(sizes[etype] * count)
+                    else:
+                        raise struct.error("bad array type")
+                    return None
+                if vtype not in sizes:
+                    raise struct.error("bad type")
+                return struct.unpack("<" + fmts[vtype], read(sizes[vtype]))[0]
+
+            if read(4) != b"GGUF":
+                return None
+            struct.unpack("<I", read(4))  # version
+            struct.unpack("<Q", read(8))  # tensor count
+            (kv_count,) = struct.unpack("<Q", read(8))
+            for _ in range(kv_count):
+                key = read_str()
+                (vtype,) = struct.unpack("<I", read(4))
+                value = skip_value(vtype)
+                if key.endswith(".block_count") and isinstance(value, int):
+                    return value
+    except (OSError, struct.error):
+        return None
+    return None
+
+
 def server_args(spec: DeploymentSpec, path: Path, port: int, ctx: EngineContext,
-                mmproj: Path | None = None) -> list[str]:
+                mmproj: Path | None = None, weights_bytes: int | None = None,
+                block_count: int | None = None) -> list[str]:
     """llama-server flags from the deployment options (LM Studio-style knobs).
 
     ``--jinja`` is always on: tool calling and template kwargs need it. When the repo ships a
@@ -353,6 +413,13 @@ def server_args(spec: DeploymentSpec, path: Path, port: int, ctx: EngineContext,
     gpu_layers = o.get("n_gpu_layers")
     if gpu_layers is None:
         gpu_layers = 999 if ctx.gpus else 0
+        # Small-VRAM GPUs (e.g. 8 GB): cap layers to the share of the weights that fits,
+        # so the rest runs from RAM instead of OOM-crashing the load.
+        if ctx.gpus and weights_bytes and block_count and ctx.hw.gpus:
+            total_vram = sum(g.vram_total for g in ctx.hw.gpus)
+            if total_vram and weights_bytes > total_vram * 0.88:
+                frac = max(0.0, min(1.0, (total_vram * 0.88) / weights_bytes))
+                gpu_layers = max(0, round(block_count * frac))
     kv = str(o.get("kv_cache_type") or "f16")
     kv_k = str(o.get("kv_cache_type_k") or kv)
     kv_v = str(o.get("kv_cache_type_v") or kv)
@@ -460,7 +527,12 @@ async def deploy(spec: DeploymentSpec, ctx: EngineContext) -> tuple[OpenAIUpstre
     path, mmproj = await model_files(spec, ctx)
     exe = await server_binary(ctx, spec.model.engine)
     port = free_port()
-    cmd = [exe, *server_args(spec, path, port, ctx, mmproj=mmproj)]
+    try:
+        weights_bytes = path.stat().st_size
+    except OSError:
+        weights_bytes = None
+    cmd = [exe, *server_args(spec, path, port, ctx, mmproj=mmproj, weights_bytes=weights_bytes,
+                             block_count=gguf_block_count(path))]
     env = ctx.env()
     # Release archives ship shared libraries next to the binary.
     libdir = str(Path(exe).parent)

@@ -97,6 +97,50 @@ def test_pick_gguf_empty_dir(tmp_path):
         _pick_gguf(tmp_path)
 
 
+def test_gguf_block_count_parses_header(tmp_path):
+    import struct
+
+    from kaggleui.engines.llamacpp import gguf_block_count
+
+    def s(x):
+        b = x.encode()
+        return struct.pack("<Q", len(b)) + b
+
+    def kv(key, vtype, payload):
+        return s(key) + struct.pack("<I", vtype) + payload
+
+    data = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 0) + struct.pack("<Q", 3)
+    data += kv("general.architecture", 8, s("qwen3"))
+    data += kv("qwen3.rope.dimension_sections", 9,
+               struct.pack("<I", 5) + struct.pack("<Q", 4) + struct.pack("<4i", 11, 11, 10, 0))
+    data += kv("qwen3.block_count", 4, struct.pack("<I", 36))
+    f = tmp_path / "m.gguf"
+    f.write_bytes(data)
+    assert gguf_block_count(f) == 36
+    assert gguf_block_count(tmp_path / "missing.gguf") is None
+
+
+def test_small_vram_caps_gpu_layers(paths, hw, tmp_path):
+    ctx = _ctx(paths, hw("p100"), gpus=(0,))  # single 16 GB GPU
+    args = server_args(_spec(), tmp_path / "m.gguf", 9000, ctx,
+                       weights_bytes=20_000_000_000, block_count=36)
+    ngl = int(args[args.index("--n-gpu-layers") + 1])
+    assert 20 <= ngl <= 30 and ngl < 36
+    # Without size info the previous behaviour (all layers) is unchanged.
+    args = server_args(_spec(), tmp_path / "m.gguf", 9000, ctx)
+    assert args[args.index("--n-gpu-layers") + 1] == "999"
+
+
+def test_single_model_mode_predicate():
+    from types import SimpleNamespace
+
+    from kaggleui.deploy.manager import single_model_mode
+
+    assert single_model_mode(SimpleNamespace(gpus=[SimpleNamespace(vram_total=8_000_000_000)]))
+    assert not single_model_mode(SimpleNamespace(gpus=[SimpleNamespace(vram_total=16_000_000_000)]))
+    assert not single_model_mode(SimpleNamespace(gpus=[]))
+
+
 def test_pick_mmproj_prefers_f16_projector(tmp_path):
     from kaggleui.engines.llamacpp import _pick_mmproj
 

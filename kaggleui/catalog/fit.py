@@ -210,6 +210,8 @@ def assess(c: Candidate, hw: HardwareProfile) -> Fit:
         if kv <= 0 or room <= 0:
             return {}
         new_ctx = max(512, int(c.ctx * room / kv) // 512 * 512)
+        if c.kv_cache_factor >= 1.0 and kv * 0.53 <= room and new_ctx < c.ctx // 2:
+            return {"kv_cache_type": "q8_0"}
         return {"ctx": new_ctx} if new_ctx < c.ctx else {}
 
     if not c.engine:

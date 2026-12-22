@@ -10,6 +10,8 @@ from .schemas import Preset
 
 ON_KAGGLE = os.path.isdir("/kaggle/working") or "KAGGLE_KERNEL_RUN_TYPE" in os.environ
 ON_COLAB = "COLAB_RELEASE_TAG" in os.environ or "COLAB_GPU" in os.environ
+ON_PAPERSPACE = os.environ.get("KAGGLEUI_PLATFORM", "").lower() == "paperspace" or (
+    os.path.isdir("/storage") and os.path.isdir("/notebooks"))
 
 DEFAULT_PORT = int(os.environ.get("KAGGLEUI_PORT", "8890"))
 
@@ -29,7 +31,12 @@ class Paths:
     def __init__(self, home: Path | None = None):
         default = os.environ.get("KAGGLEUI_HOME")
         if not default and _truthy(os.environ.get("KAGGLEUI_PERSIST")):
-            default = "/kaggle/working/kaggleui" if ON_KAGGLE else str(Path.cwd() / ".kaggleui")
+            if ON_KAGGLE:
+                default = "/kaggle/working/kaggleui"
+            elif ON_PAPERSPACE:
+                default = "/storage/kaggleui"  # Paperspace persistent volume
+            else:
+                default = str(Path.cwd() / ".kaggleui")
         self.home = Path(home or default or "/tmp/kaggleui")
         self.models = self.home / "models"
         self.hf_home = self.models / "hf"
@@ -75,4 +82,4 @@ def default_tunnel() -> str:
     env = os.environ.get("KAGGLEUI_TUNNEL")
     if env:
         return env
-    return "cloudflare" if (ON_KAGGLE or ON_COLAB) else "none"
+    return "cloudflare" if (ON_KAGGLE or ON_COLAB or ON_PAPERSPACE) else "none"

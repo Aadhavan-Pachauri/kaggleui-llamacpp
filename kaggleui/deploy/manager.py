@@ -24,6 +24,12 @@ if TYPE_CHECKING:
 ACTIVE = {"queued", "installing", "downloading", "loading", "ready"}
 
 
+def single_model_mode(hw) -> bool:
+    """Small-VRAM machines (e.g. a single 8 GB GPU): load one model at a time, swapping the rest out."""
+    total = sum(g.vram_total for g in hw.gpus)
+    return 0 < total <= 12_000_000_000
+
+
 @dataclass
 class Deployment:
     id: str
@@ -196,6 +202,12 @@ class DeploymentManager:
             hw = st.probe.snapshot()
             where = f"TPU ({len(hw.tpus)} chips)" if hw.accelerator == "tpu" and hw.tpus else f"GPUs {dep.gpus or 'none'}"
             self._log(dep, f"Deploying {dep.spec.model.id} with {dep.spec.model.engine} on {where}")
+            if single_model_mode(hw):
+                for other in list(self.deployments.values()):
+                    if other.id != dep.id and other.status in ACTIVE:
+                        self._log(dep, f"Small-VRAM machine: stopping '{other.served_name}' "
+                                       "— one model loaded at a time")
+                        await self.stop(other.id)
             if dep.spec.interface == "comfyui":
                 await st.interfaces.start(dep, ctx)
                 dep.info["runtime"] = "comfyui"

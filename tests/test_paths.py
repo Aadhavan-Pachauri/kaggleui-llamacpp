@@ -28,3 +28,13 @@ def test_explicit_home_wins_over_persist(monkeypatch, tmp_path):
     monkeypatch.setenv("KAGGLEUI_PERSIST", "1")
     monkeypatch.setenv("KAGGLEUI_HOME", str(tmp_path / "custom"))
     assert Paths().home == tmp_path / "custom"
+
+
+def test_paperspace_persist_home(monkeypatch):
+    import kaggleui.config as cfg
+
+    monkeypatch.setattr(cfg, "ON_PAPERSPACE", True)
+    monkeypatch.setattr(cfg, "ON_KAGGLE", False)
+    monkeypatch.delenv("KAGGLEUI_HOME", raising=False)
+    monkeypatch.setenv("KAGGLEUI_PERSIST", "1")
+    assert str(cfg.Paths().home) == "/storage/kaggleui"

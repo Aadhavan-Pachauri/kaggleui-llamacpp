@@ -9,7 +9,11 @@
 set -e
 export KAGGLEUI_PERSIST=1
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [ -d /kaggle/working ]; then
+if [ -d /storage ] && [ -d /notebooks ]; then
+  HOME_DIR="${KAGGLEUI_HOME:-/storage/kaggleui}"
+  REPO_DIR="${KAGGLEUI_REPO:-/storage/kaggleui-llamacpp}"
+  BACKUP_DIR="${KAGGLEUI_BACKUP_DIR:-/storage/backup}"
+elif [ -d /kaggle/working ]; then
   HOME_DIR="${KAGGLEUI_HOME:-/kaggle/working/kaggleui}"
   REPO_DIR="${KAGGLEUI_REPO:-/kaggle/working/kaggleui-llamacpp}"
   BACKUP_DIR="${KAGGLEUI_BACKUP_DIR:-/kaggle/working/backup}"

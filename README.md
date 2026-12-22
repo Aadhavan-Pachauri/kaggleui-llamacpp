@@ -83,6 +83,20 @@ These new audio adapters are **experimental and have not been verified with real
 - **Stop button** (top bar ⏻): saves everything with a live progress bar (snapshot → zip → upload), then stops the server itself — turn the notebook off. Next session (same or new notebook) one command restores it all: `bash restore.sh` when S3 env keys are present, or `bash restore.sh <you>/kaggleui-system <you>/kaggleui-models` for Kaggle Datasets.
   **Which key is for what:** KaggleUI API key = external apps calling your models (`/v1`) only, unrelated to backups · `KAGGLE_API_TOKEN` = publishing Kaggle Dataset backups · `KAGGLEUI_S3_*` (endpoint/bucket/access/secret/region) = your S3-compatible backup storage · `CF_TUNNEL_TOKEN` = Cloudflare Zero Trust tunnel hostname only · `HF_TOKEN` = gated Hugging Face models. Reading mounted Kaggle Datasets needs no key; S3 restore reads the same `KAGGLEUI_S3_*` names from Kaggle Secrets automatically.
 
+## Run it on Paperspace Gradient
+
+Paperspace works with the same one-cell flow. Persistent storage is `/storage`, so with persistence on everything (models, venvs, compiled engines) survives machine restarts — no re-downloads or rebuilds:
+
+```python
+!git clone https://github.com/Aadhavan-Pachauri/kaggleui-llamacpp.git
+%cd kaggleui-llamacpp
+!pip install -q -e . ninja
+import kaggleui
+kaggleui.launch()   # KAGGLEUI_PERSIST=1 is picked up automatically on Paperspace (/storage/kaggleui)
+```
+
+Notes for Paperspace: set `KAGGLEUI_PERSIST=1` before launch if detection missed (or just rely on `/storage`); the **Stop** button + `bash restore.sh` flows work the same (restore homes resolve to `/storage/kaggleui`). On 8 GB GPUs (e.g. P4000, compute capability 6.1) KaggleUI runs in **single-model mode**: only one model is loaded at a time (starting a new deployment stops the previous one), llama.cpp layers are auto-capped to the share of the weights that fits VRAM (rest runs from RAM), vLLM is correctly marked incompatible (needs sm70+), and llama.cpp builds from source for Pascal instead of using prebuilt binaries. Small models still load fully on-GPU.
+
 ## Run it on Kaggle
 
 1. Create a notebook on [kaggle.com](https://www.kaggle.com/code) (**+ Create → New Notebook**).

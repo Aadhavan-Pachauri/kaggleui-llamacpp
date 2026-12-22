@@ -123,7 +123,10 @@ def render_run_script(state: AppState, manifest: dict | None = None) -> str:
 # reusing whatever already exists in the persistent home (models, venvs, compiled engines).
 set -e
 export KAGGLEUI_PERSIST=1
-if [ -d /kaggle/working ]; then
+if [ -d /storage ] && [ -d /notebooks ]; then
+  HOME_DIR="${{KAGGLEUI_HOME:-/storage/kaggleui}}"
+  REPO_DIR="${{KAGGLEUI_REPO:-/storage/kaggleui-llamacpp}}"
+elif [ -d /kaggle/working ]; then
   HOME_DIR="${{KAGGLEUI_HOME:-/kaggle/working/kaggleui}}"
   REPO_DIR="${{KAGGLEUI_REPO:-/kaggle/working/kaggleui-llamacpp}}"
 else
@@ -192,8 +195,13 @@ def locate_manifest(paths) -> Path | None:
     home_file = manifest_path(paths)
     if home_file.exists():
         return home_file
-    root = Path(os.environ.get("KAGGLEUI_INPUT_DIR", "/kaggle/input"))
-    if root.is_dir():
+    roots = [Path(os.environ.get("KAGGLEUI_INPUT_DIR", "/kaggle/input")),
+             Path("/datasets"), Path("/storage/datasets")]
+    seen: set[Path] = set()
+    for root in roots:
+        if root in seen or not root.is_dir():
+            continue
+        seen.add(root)
         for cand in sorted(root.glob("*/kaggleui/suspend.json")) + sorted(root.glob("*/suspend.json")):
             return cand
     return None
