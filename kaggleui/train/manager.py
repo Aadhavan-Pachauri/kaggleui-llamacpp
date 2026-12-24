@@ -599,6 +599,7 @@ class TrainManager:
             "group_by_length": bool(body.get("group_by_length", True)),
             "gguf_hint": bool(body.get("gguf")), "variant": body.get("variant"),
             "save_checkpoints": bool(body.get("save_checkpoints", True)),
+            "torch_compile": bool(body.get("torch_compile")),
             "save_steps": int(body.get("save_steps") or 50),
             "resume_checkpoint": body.get("resume_checkpoint"),
             "_lr_explicit": body.get("lr") is not None,

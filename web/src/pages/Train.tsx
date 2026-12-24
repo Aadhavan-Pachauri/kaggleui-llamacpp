@@ -206,6 +206,7 @@ export default function Train() {
   const [outputFormat, setOutputFormat] = useState<"adapter" | "merged" | "gguf">("gguf");
   const [quant, setQuant] = useState("Q4_K_M");
   const [packing, setPacking] = useState(true);
+  const [torchCompile, setTorchCompile] = useState(false);
   const [rowsOverride, setRowsOverride] = useState("");
   const [ftError, setFtError] = useState("");
 
@@ -235,7 +236,7 @@ export default function Train() {
       base_model: picked?.base ?? "", method, backend, gguf: !!picked?.gguf, datasets: datasetsBody(),
       epochs: num(epochs) ?? 1, lr: num(lr), rank: num(rank) ?? 16,
       seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
-      packing, output_format: outputFormat, ...(outputFormat === "gguf" ? { quant } : {}),
+      packing, torch_compile: torchCompile, output_format: outputFormat, ...(outputFormat === "gguf" ? { quant } : {}),
     }),
     onSuccess: () => { setFtError(""); qc.invalidateQueries({ queryKey: ["train"] }); },
     onError: (e) => setFtError(errText(e)),
@@ -254,6 +255,7 @@ export default function Train() {
 
   const steps = ["Model", "Dataset", "Settings", "Review & launch"];
   const canNext = step === 0 ? !!picked : step === 1 ? datasetReady : true;
+  const isPrism = !!picked?.gguf && (PRISM_QUANT_TARGETS.includes(quant) || /bonsai|prism/i.test(picked?.base ?? ""));
 
   const modelRow = (key: string, title: string, sub: string, badge: string | null, onClick: () => void, active: boolean) => (
     <button key={key} type="button" onClick={onClick}
@@ -551,8 +553,9 @@ export default function Train() {
             <Field label="Seq length"><Input type="number" min={128} step={128} value={seqLen} onChange={(e) => setSeqLen(e.target.value)} /></Field>
             <Field label="Batch size (per GPU)"><Input type="number" min={1} value={batchSize} onChange={(e) => setBatchSize(e.target.value)} /></Field>
             <Field label="Grad accumulation"><Input type="number" min={1} value={gradAccum} onChange={(e) => setGradAccum(e.target.value)} /></Field>
-            <div className="flex items-end pb-1">
+            <div className="flex flex-col justify-end gap-2 pb-1">
               <Toggle checked={packing} onChange={setPacking} label="Pack sequences" hint="Concatenates short examples: much faster, no padding waste." />
+              <Toggle checked={torchCompile} onChange={setTorchCompile} label="torch.compile" hint="Fuses kernels for extra speed; first run compiles (a few minutes)." />
             </div>
           </div>
         </section>
@@ -579,6 +582,15 @@ export default function Train() {
             <dt className="text-fg-3">Run</dt><dd>{epochs} epoch(s) · lr {lr || "auto"} · seq {seqLen} · batch {batchSize}×{gradAccum}{packing ? " · packed" : ""}</dd>
             <dt className="text-fg-3">Output</dt><dd>{outputFormat}{outputFormat === "gguf" ? ` (${quant})` : ""}</dd>
           </dl>
+          {isPrism && (
+            <p className="mt-3 rounded-lg border border-line bg-bg-2 px-3 py-2 text-[12.5px] leading-relaxed text-fg-2">
+              <b className="text-fg">PrismML 1-bit model:</b> the adapter trains with the base frozen at its exact
+              quantized values and serves on the original GGUF via <code className="font-mono">--lora</code>. PTQ1_0/PQ2_0
+              files themselves can&apos;t be expanded by any open tool (the fork&apos;s quantizer refuses), so if this repo
+              only ships PTQ1_0, training stops with that explanation — pick a higher-precision quant file of the model,
+              or merge + requantize output instead of a bare adapter.
+            </p>
+          )}
           {ftError && <p className="mt-3 text-[13px] text-worst">{ftError}</p>}
           <div className="mt-4 flex flex-wrap gap-2">
             <Button variant="primary" onClick={() => launchFinetune.mutate()} disabled={launchFinetune.isPending || !picked}>

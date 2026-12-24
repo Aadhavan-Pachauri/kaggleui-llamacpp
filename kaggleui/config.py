@@ -12,6 +12,7 @@ ON_KAGGLE = os.path.isdir("/kaggle/working") or "KAGGLE_KERNEL_RUN_TYPE" in os.e
 ON_COLAB = "COLAB_RELEASE_TAG" in os.environ or "COLAB_GPU" in os.environ
 ON_PAPERSPACE = os.environ.get("KAGGLEUI_PLATFORM", "").lower() == "paperspace" or (
     os.path.isdir("/storage") and os.path.isdir("/notebooks"))
+ON_MODAL = os.environ.get("KAGGLEUI_PLATFORM", "").lower() == "modal"
 
 DEFAULT_PORT = int(os.environ.get("KAGGLEUI_PORT", "8890"))
 
@@ -35,6 +36,8 @@ class Paths:
                 default = "/kaggle/working/kaggleui"
             elif ON_PAPERSPACE:
                 default = "/storage/kaggleui"  # Paperspace persistent volume
+            elif ON_MODAL:
+                default = "/data/kaggleui"  # Modal Volume mount (see modal_app.py)
             elif ON_COLAB:
                 # Google Drive (when mounted) survives Colab runtime recycling; /content does not.
                 default = ("/content/drive/MyDrive/kaggleui"
@@ -89,4 +92,6 @@ def default_tunnel() -> str:
     env = os.environ.get("KAGGLEUI_TUNNEL")
     if env:
         return env
+    if ON_MODAL:
+        return "none"  # Modal provides the public HTTPS URL itself
     return "cloudflare" if (ON_KAGGLE or ON_COLAB or ON_PAPERSPACE) else "none"

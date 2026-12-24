@@ -83,6 +83,18 @@ These new audio adapters are **experimental and have not been verified with real
 - **Stop button** (top bar ⏻): saves everything with a live progress bar (snapshot → zip → upload), then stops the server itself — turn the notebook off. Next session (same or new notebook) one command restores it all: `bash restore.sh` when S3 env keys are present, or `bash restore.sh <you>/kaggleui-system <you>/kaggleui-models` for Kaggle Datasets.
   **Which key is for what:** KaggleUI API key = external apps calling your models (`/v1`) only, unrelated to backups · `KAGGLE_API_TOKEN` = publishing Kaggle Dataset backups · `KAGGLEUI_S3_*` (endpoint/bucket/access/secret/region) = your S3-compatible backup storage · `CF_TUNNEL_TOKEN` = Cloudflare Zero Trust tunnel hostname only · `HF_TOKEN` = gated Hugging Face models. Reading mounted Kaggle Datasets needs no key; S3 restore reads the same `KAGGLEUI_S3_*` names from Kaggle Secrets automatically.
 
+## Run it on Modal (serverless GPU)
+
+Deploy the whole panel as a Modal web endpoint with a GPU attached and a persistent volume — no notebook sessions to babysit:
+
+```bash
+pip install -q modal
+modal token set   # once; or set MODAL_TOKEN_ID / MODAL_TOKEN_SECRET
+modal deploy modal_app.py
+```
+
+Open the printed `https://…modal.run` URL (the admin token is printed in the container logs; set `KAGGLEUI_ADMIN_TOKEN` via a Modal secret to keep it fixed). Everything persistent lives on the `kaggleui-home` volume (`/data/kaggleui`): models, venvs, compiled llama.cpp/PrismML builds and suspend snapshots survive container recycling. Change `gpu=` in `modal_app.py` (default L4 24 GB; T4/A10G/L40S/A100 available) and raise `scaledown_window` while actively serving — processes don't survive container recycling, but the Stop/backup/restore flows do. Training, deployments, vision/tools and WS APIs all work inside the Modal deployment exactly as on Kaggle.
+
 ## Run it on Google Colab
 
 One-liner cell (works on a totally fresh runtime; persistence auto-resolves — Google Drive when mounted, else `/content`):

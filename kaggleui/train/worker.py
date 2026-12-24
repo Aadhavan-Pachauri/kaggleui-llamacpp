@@ -42,6 +42,11 @@ def run_quantize(spec: dict) -> dict:
     return {"output_gguf": str(out)}
 
 
+def _attn_implementation(sm: int | None, flash_available: bool) -> str:
+    """FlashAttention-2 (Ampere+) when available, else SDPA (T4/Pascal-safe)."""
+    return "flash_attention_2" if (sm or 0) >= 80 and flash_available else "sdpa"
+
+
 def _examples(ds, tokenizer) -> list[tuple[str, str | None]]:
     cols = set(ds.column_names)
     out: list[tuple[str, str | None]] = []
@@ -158,8 +163,15 @@ def run_finetune(spec: dict) -> dict:
     bf16_ok = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     torch_dtype = torch.bfloat16 if bf16_ok else torch.float16
     if model is None:
+        import importlib.util
+
+        sm = None
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            sm = major * 10 + minor
         load_kwargs: dict = {"trust_remote_code": bool(spec.get("trust_remote_code")),
-                             "attn_implementation": "sdpa"}
+                             "attn_implementation": _attn_implementation(
+                                 sm, importlib.util.find_spec("flash_attn") is not None)}
         if method == "qlora":
             from transformers import BitsAndBytesConfig
 
@@ -209,6 +221,7 @@ def run_finetune(spec: dict) -> dict:
         gradient_checkpointing=bool(spec.get("gradient_checkpointing")) and method == "full",
         optim=spec.get("optimizer") or "adamw_torch",
         group_by_length=bool(spec.get("group_by_length", True)), length_column_name="length",
+        torch_compile=bool(spec.get("torch_compile")),
     )
     trainer = Trainer(model=model, args=args, train_dataset=train_ds,
                       data_collator=lambda feats: _collate(feats, tokenizer.pad_token_id),

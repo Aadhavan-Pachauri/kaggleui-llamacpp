@@ -14,6 +14,16 @@ from kaggleui.server.state import AppState
 from kaggleui.train.estimate import estimate_training, parse_params_b
 
 
+def test_attn_implementation_choice():
+    from kaggleui.train.worker import _attn_implementation
+
+    assert _attn_implementation(90, True) == "flash_attention_2"
+    assert _attn_implementation(80, True) == "flash_attention_2"
+    assert _attn_implementation(75, True) == "sdpa"   # T4: no FA2
+    assert _attn_implementation(90, False) == "sdpa"  # package missing
+    assert _attn_implementation(None, True) == "sdpa"
+
+
 def test_dataset_rows_parsers():
     from kaggleui.train.estimate import _rows_from_carddata, _rows_from_parquet
 

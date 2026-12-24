@@ -37,9 +37,23 @@ def test_paperspace_persist_home(monkeypatch):
 
     monkeypatch.setattr(cfg, "ON_PAPERSPACE", True)
     monkeypatch.setattr(cfg, "ON_KAGGLE", False)
+    monkeypatch.setattr(cfg, "ON_MODAL", False)
     monkeypatch.delenv("KAGGLEUI_HOME", raising=False)
     monkeypatch.setenv("KAGGLEUI_PERSIST", "1")
     assert str(cfg.Paths().home) == "/storage/kaggleui"
+
+
+def test_modal_persist_home(monkeypatch):
+    import kaggleui.config as cfg
+
+    monkeypatch.setattr(cfg, "ON_MODAL", True)
+    monkeypatch.setattr(cfg, "ON_KAGGLE", False)
+    monkeypatch.setattr(cfg, "ON_PAPERSPACE", False)
+    monkeypatch.setattr(cfg, "ON_COLAB", False)
+    monkeypatch.delenv("KAGGLEUI_HOME", raising=False)
+    monkeypatch.setenv("KAGGLEUI_PERSIST", "1")
+    assert str(cfg.Paths().home) == "/data/kaggleui"
+    assert cfg.default_tunnel() == "none"
 
 
 def test_colab_persist_home_fallback(monkeypatch):
