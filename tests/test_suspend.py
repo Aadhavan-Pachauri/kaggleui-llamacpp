@@ -198,6 +198,7 @@ async def test_gguf_training_stays_adapter_only(client, state, monkeypatch):
 
     async def fake_run(self, job, spec):
         called["spec"] = spec
+        job["status"] = "done"
 
     monkeypatch.setattr(mgr.TrainManager, "_prepare_gguf_for_adapter", fake_prepare_gguf)
     monkeypatch.setattr(mgr.TrainManager, "_run", fake_run)
