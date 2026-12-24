@@ -78,9 +78,9 @@ def _read_kv(f, vtype: int):
             return [_decode_str(f) for _ in range(count)]
         if elem_type not in _KV_SIZES:
             raise ValueError(f"unknown GGUF array element type {elem_type}")
-        fmt = "<" + _KV_FMTS[elem_type]
+        fmt = "<" + _KV_FMTS[elem_type] * count
         size = _KV_SIZES[elem_type]
-        return list(struct.unpack(fmt * count, f.read(size * count)))
+        return list(struct.unpack(fmt, f.read(size * count)))
     if vtype not in _KV_SIZES:
         raise ValueError(f"unknown GGUF value type {vtype}")
     return struct.unpack("<" + _KV_FMTS[vtype], f.read(_KV_SIZES[vtype]))[0]
@@ -112,7 +112,7 @@ def read_gguf(path: str | Path) -> GGUFHeader:
         for _ in range(tensor_count):
             name = _decode_str(f)
             (ndim,) = struct.unpack("<I", read(4))
-            dims = tuple(int(d) for d in struct.unpack("<" + "I" * ndim, read(4 * ndim)))
+            dims = tuple(int(d) for d in struct.unpack("<" + "Q" * ndim, read(8 * ndim)))
             (type_id,) = struct.unpack("<I", read(4))
             (offset,) = struct.unpack("<Q", read(8))
             n_elements = 1

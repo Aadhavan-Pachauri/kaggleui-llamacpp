@@ -86,12 +86,18 @@ def _build_synthetic_gguf(path, arch="qwen35", tensor_types=(0, 1), type_names=(
     def kv(key, vtype, payload):
         return s(key) + struct.pack("<I", vtype) + payload
 
-    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(tensor_types)) + struct.pack("<Q", 3)
+    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(tensor_types)) + struct.pack("<Q", 6)
     head += kv("general.architecture", 8, s(arch))
     head += kv("general.file_type", 4, struct.pack("<I", 143))
     head += kv(f"{arch}.block_count", 4, struct.pack("<I", 64))
+    # Metadata arrays (int array + string array) like real GGUF files carry.
+    head += kv(f"{arch}.rope.dimension_sections", 9,
+               struct.pack("<I", 5) + struct.pack("<Q", 4) + struct.pack("<4i", 11, 11, 10, 0))
+    head += kv("tokenizer.ggml.tokens", 9,
+               struct.pack("<I", 8) + struct.pack("<Q", 2) + s("hello") + s("world"))
+    head += kv("tokenizer.ggml.merges", 9, struct.pack("<I", 8) + struct.pack("<Q", 0))
     for name, tid in zip(type_names, tensor_types):
-        head += s(name) + struct.pack("<I", 2) + struct.pack("<II", 4, 8) + struct.pack("<I", tid) + struct.pack("<Q", 0)
+        head += s(name) + struct.pack("<I", 2) + struct.pack("<QQ", 4, 8) + struct.pack("<I", tid) + struct.pack("<Q", 0)
     pad = (32 - len(head) % 32) % 32
     path.write_bytes(head + b"\0" * pad + b"\x00" * 4096)
 
@@ -111,6 +117,26 @@ def test_gguf_inspection_is_publisher_agnostic_and_refuses_unverified(tmp_path):
     ok = inspect_gguf(verified)
     assert ok["trainable"] is True and ok["formats"] == ["F16", "Q8_0"]
     assert select_training_base(read_gguf(verified))["supported"] is True
+
+
+def test_gguf_metadata_arrays_parse(tmp_path):
+    path = tmp_path / "arrays.gguf"
+    _build_synthetic_gguf(path, tensor_types=(6, 1))
+    header = read_gguf(path)
+    assert header.metadata["qwen35.rope.dimension_sections"] == [11, 11, 10, 0]
+    assert header.metadata["tokenizer.ggml.tokens"] == ["hello", "world"]
+    assert header.metadata["tokenizer.ggml.merges"] == []
+    # GGUF stores tensor dims as uint64 — shapes must survive parsing.
+    assert header.tensors[0].shape == (4, 8) and header.tensors[0].n_elements == 32
+
+
+def test_custom_ggml_type_is_detected_and_refused(tmp_path):
+    path = tmp_path / "custom41.gguf"
+    _build_synthetic_gguf(path, tensor_types=(41, 1))  # observed Bonsai Q1_0 type id
+    info = inspect_gguf(path)
+    assert info["trainable"] is False
+    assert "CUSTOM:41" in info["reason"]
+    assert info["quant_types"] == {"CUSTOM:41": 1, "F16": 1}
 
 
 def test_runtime_dispatch_uses_capability_not_publisher():
