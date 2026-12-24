@@ -377,15 +377,17 @@ class TrainManager:
             tail.append(line)
             ctx.log(line)
 
-        rc = await run_cmd([qbin, gguf_file, str(f16), "F16"], on_line=capture)
+        rc = await run_cmd([qbin, "--allow-requantize", gguf_file, str(f16), "F16"], on_line=capture)
         if rc != 0:
-            if any("requantizing from type" in line for line in tail):
+            if any("requantizing from type" in line or "no dequantization available" in line for line in tail):
                 raise RuntimeError(
-                    f"The quantizer refuses to dequantize from {Path(gguf_file).name} "
-                    "(requantizing from a 1-bit/ternary type is disabled in the PrismML fork, and "
-                    "gguf-py has no PTQ1_0/PQ2_0 reader either). Train from a higher-precision file "
-                    "of this model (F16/Q8_0/Q6_K…) or its safetensors repo instead — the result "
-                    "still requantizes back to PTQ1_0/PQ2_0.")
+                    f"The fork's CPU quantizer has no dequantizer for {Path(gguf_file).name}'s "
+                    "1-bit/ternary type (PTQ1_0/PQ2_0 exist only as CUDA inference kernels there, "
+                    "and gguf-py has no PTQ reader either), so its exact values can't be expanded "
+                    "for training. Train from a higher-precision file of this model "
+                    "(F16/Q8_0/Q6_K…) or its safetensors repo instead — the result still "
+                    "requantizes back to PTQ1_0/PQ2_0, and adapters trained on a quantized file "
+                    "serve on that same untouched file.")
             raise RuntimeError(f"Dequantization failed (exit {rc}); see the log above")
         ok = await convert(str(f16))
         f16.unlink(missing_ok=True)
@@ -430,6 +432,13 @@ class TrainManager:
         optimizer = spec.get("native_optimizer") or "adamw"
         from .estimate import parse_params_b
 
+        if _is_quantized_gguf_name(Path(gguf_file).name):
+            raise _NativeTooBig(
+                f"Native llama-finetune trains FP weights in place and needs an F16/F32 GGUF; "
+                f"{Path(gguf_file).name} is quantized. Adapter training on the frozen quantized "
+                "weights (auto backend) is the right path for quantized models — the file stays "
+                "exactly as-is and the adapter serves on it via --lora.")
+
         params_b = parse_params_b(base) or parse_params_b(str(gguf_file))
         if params_b:
             # llama-finetune trains every weight: F16 weights + grads + optimizer state, in RAM.
@@ -438,22 +447,11 @@ class TrainManager:
                 raise _NativeTooBig(
                     f"Native full fine-tune of a ~{params_b:g}B model needs ≈{need_gb:.0f} GB RAM "
                     f"(F16 weights + optimizer); this machine has {ram_gb:.0f} GB.")
-        qbin, _script = await self._tools(ctx, flavor)
-        model_file = gguf_file
         job_dir = Path(job["job_dir"])
-        f16_path: Path | None = None
-        if _is_quantized_gguf_name(Path(gguf_file).name):
-            f16_path = job_dir / "dequantized-f16.gguf"
-            self._on_line(job["id"], f"Dequantizing {Path(gguf_file).name} to F16 for native training")
-            rc = await run_cmd([qbin, gguf_file, str(f16_path), "F16"], on_line=ctx.log)
-            if rc != 0:
-                raise RuntimeError(f"Dequantization failed (exit {rc})")
-            model_file = str(f16_path)
+        model_file = gguf_file
         f16_gb = Path(model_file).stat().st_size / 1e9
         need_gb = f16_gb * (6.0 if optimizer == "adamw" else 2.25)
         if need_gb > ram_gb * 0.85:
-            if f16_path:
-                f16_path.unlink(missing_ok=True)
             raise _NativeTooBig(
                 f"Native full fine-tune needs ≈{need_gb:.0f} GB RAM for a {f16_gb:.0f} GB F16 model; "
                 f"this machine has {ram_gb:.0f} GB.")
@@ -511,8 +509,6 @@ class TrainManager:
                 raise RuntimeError(f"Requantization to {quant} failed (exit {rc})")
             out_raw.unlink(missing_ok=True)
             job["engine"] = q_flavor
-        if f16_path:
-            f16_path.unlink(missing_ok=True)
         job["output_gguf"] = str(out_gguf)
         job["output"] = str(out_gguf)
 

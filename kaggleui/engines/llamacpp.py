@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import tarfile
 import zipfile
 from pathlib import Path
@@ -165,6 +166,33 @@ def _cuda_stub_dirs() -> list[str]:
     return [d for d in candidates if Path(d, "libcuda.so").exists() or Path(d, "libcuda.so.1").exists()]
 
 
+async def _apply_prism_patches(ctx: EngineContext, src: Path) -> None:
+    """Apply KaggleUI's patches (kaggleui/patches/*.patch) to a fresh PrismML clone, live.
+
+    Idempotent: already-applied patches are detected via reverse-check. A freshly applied
+    patch deletes the build dir so the next build picks the changes up. Failures only warn —
+    an unpatched build is better than no build.
+    """
+    patch_dir = Path(__file__).parent / "patches"
+    if not patch_dir.is_dir():
+        return
+    for patch in sorted(patch_dir.glob("*.patch")):
+        rc_check = await run_cmd(["git", "-C", str(src), "apply", "--check", str(patch)])
+        if rc_check == 0:
+            rc = await run_cmd(["git", "-C", str(src), "apply", str(patch)], on_line=ctx.log)
+            if rc == 0:
+                ctx.log(f"Applied patch {patch.name} to the PrismML fork")
+                shutil.rmtree(src / "build", ignore_errors=True)
+            else:
+                ctx.log(f"WARNING: patch {patch.name} failed to apply; continuing unpatched")
+        else:
+            rc_rev = await run_cmd(["git", "-C", str(src), "apply", "--reverse", "--check", str(patch)])
+            if rc_rev == 0:
+                ctx.log(f"Patch {patch.name} already applied to the PrismML fork")
+            else:
+                ctx.log(f"WARNING: patch {patch.name} does not apply cleanly (fork may have moved); continuing unpatched")
+
+
 async def _build_from_source(ctx: EngineContext, repo: str, label: str,
                              targets: tuple[str, ...] = ("llama-server",)) -> str:
     src = ctx.paths.src / repo.split("/")[1]
@@ -173,6 +201,8 @@ async def _build_from_source(ctx: EngineContext, repo: str, label: str,
         rc = await run_cmd(["git", "clone", "--depth", "1", f"https://github.com/{repo}.git", str(src)], on_line=ctx.log)
         if rc != 0:
             raise DeployError(f"Couldn't clone {repo}. Is Internet enabled?")
+    if repo == PRISM_REPO:
+        await _apply_prism_patches(ctx, src)
     exe = _find_in(src / "build", targets)
     if exe:
         return exe

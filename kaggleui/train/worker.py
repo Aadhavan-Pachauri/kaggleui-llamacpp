@@ -27,7 +27,7 @@ def _quantize(convert_script: str | None, quantize_binary: str, source_dir: str,
             raise RuntimeError(f"convert_hf_to_gguf.py failed ({r.returncode})")
         gguf = f16
     emit({"event": "progress", "phase": "quantizing", "message": f"Quantizing to {quant}"})
-    r = subprocess.run([quantize_binary, gguf, out_gguf, quant])
+    r = subprocess.run([quantize_binary, "--allow-requantize", gguf, out_gguf, quant])
     if r.returncode != 0:
         raise RuntimeError(f"llama-quantize failed ({r.returncode})")
 
