@@ -28,8 +28,16 @@ AUX_EXTS = (".json", ".txt", ".model", ".tiktoken", ".py", ".jinja", ".vocab")
 
 
 def is_prism_quant(name: str | None) -> bool:
-    """True for PrismML ternary/1-bit GGUF quants (PQ2_0, PTQ1_0, Hadamard) that need the fork."""
-    return bool(name) and bool(PRISM_QUANT_RE.search(name))
+    """True when a format requires ternary/sub-bit runtime kernels (capability, not publisher).
+
+    Dispatch is by quantization encoding from :mod:`kaggleui.lowbit`, never by model name.
+    """
+    from ..lowbit.codecs import canonical_format, format_info
+
+    key = canonical_format(name)
+    if key is None:
+        return bool(name) and bool(PRISM_QUANT_RE.search(name))
+    return format_info(key)["required_runtime"] == "ternary_kernels"
 
 
 def _headers() -> dict[str, str]:

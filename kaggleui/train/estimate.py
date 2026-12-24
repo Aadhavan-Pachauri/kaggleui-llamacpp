@@ -7,6 +7,8 @@ import re
 
 import httpx
 
+from ..lowbit.codecs import FORMATS as _LOWBIT_FORMATS
+
 # FP16/BF16 tensor-core TFLOPS by GPU family (peak); MFU accounts for real-world efficiency.
 GPU_TFLOPS = (
     ("h100", 989.0), ("h200", 989.0), ("a100", 312.0), ("l40", 146.0), ("l4", 121.0),
@@ -16,10 +18,11 @@ GPU_TFLOPS = (
 DEFAULT_MFU = 0.35
 
 METHODS = ("full", "lora", "qlora")
-# GGUF quantization targets understood by llama-quantize (upstream / PrismML fork).
-QUANT_TARGETS = ("Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "Q2_K", "F16")
-PRISM_QUANT_TARGETS = ("PQ2_0", "PTQ1_0")
-ALL_QUANT_TARGETS = QUANT_TARGETS + PRISM_QUANT_TARGETS
+# Export/quantize targets follow the registered low-bit format matrix (verified + declared unverified).
+
+QUANT_TARGETS = tuple(sorted(k for k, v in _LOWBIT_FORMATS.items() if v.verified and v.required_runtime == "uniform_quant"))
+LOWBIT_TARGETS = tuple(sorted(k for k, v in _LOWBIT_FORMATS.items() if v.required_runtime == "ternary_kernels"))
+ALL_QUANT_TARGETS = QUANT_TARGETS + LOWBIT_TARGETS
 
 
 def gpu_tflops(name: str | None) -> float:

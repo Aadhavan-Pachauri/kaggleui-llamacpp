@@ -144,6 +144,8 @@ export const api = {
       `/_kui/api/train/datasets/search?q=${encodeURIComponent(q)}`),
   suspend: () => request<{ created_at: number; path: string; script_path: string; deployments: number; train_jobs: number }>(
     "/_kui/api/suspend", { method: "POST" }),
+  lowbitFormats: () => request<{ verified: string[]; unverified: string[]; universal_compatibility: boolean }>(
+    "/_kui/api/lowbit/formats"),
   suspendResume: () => request<{ resumed?: boolean; deployments?: number; train_jobs?: number }>(
     "/_kui/api/suspend/resume", { method: "POST" }),
   suspendBackup: (systemDataset: string, modelsDataset: string) => request<{ state: string; phase: string | null; message: string | null; system_dataset: string | null; models_dataset: string | null; logs: string[] }>(

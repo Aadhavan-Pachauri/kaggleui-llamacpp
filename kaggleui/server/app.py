@@ -483,6 +483,27 @@ def create_app(state: AppState) -> FastAPI:
         require_admin(request)
         return state.train.list()
 
+    @app.get("/_kui/api/lowbit/formats")
+    async def lowbit_formats(request: Request):
+        """Verified/unverified quantization formats and their required kernel capabilities."""
+        require_admin(request)
+        from ..lowbit import format_status
+
+        return format_status()
+
+    @app.get("/_kui/api/lowbit/inspect")
+    async def lowbit_inspect(request: Request, path: str = ""):
+        """Inspect a local GGUF's architecture, tensor layout and quantization capability."""
+        require_admin(request)
+        from ..lowbit import inspect_gguf
+
+        if not path:
+            raise HTTPException(400, "path is required")
+        try:
+            return inspect_gguf(path)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.post("/_kui/api/train/estimate")
     async def train_estimate(request: Request, body: dict = Body(...)):
         require_admin(request)

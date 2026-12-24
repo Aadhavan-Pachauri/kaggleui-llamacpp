@@ -10,7 +10,7 @@ import { bytes, cx, duration, params as paramsLabel } from "../lib/format";
 import type { CatalogItem, TrainJob } from "../lib/types";
 
 const QUANT_TARGETS = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "Q2_K", "F16"];
-const PRISM_QUANT_TARGETS = ["PQ2_0", "PTQ1_0"];
+const SUBBIT_QUANT_TARGETS = ["TQ1_0", "TQ2_0", "PQ2_0", "PTQ1_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S"];
 const GGUF_ENGINES = new Set(["ollama", "llama_cpp", "llama_cpp_prism"]);
 
 const num = (v: string) => (v === "" ? undefined : Number(v));
@@ -103,7 +103,7 @@ function isGgufRef(engine: string | null, base: string): boolean {
 
 function guessQuant(text: string): string {
   const upper = text.toUpperCase();
-  const all = [...PRISM_QUANT_TARGETS, ...QUANT_TARGETS];
+  const all = [...SUBBIT_QUANT_TARGETS, ...QUANT_TARGETS];
   return all.find((q) => upper.includes(q)) ?? "Q4_K_M";
 }
 
@@ -255,7 +255,8 @@ export default function Train() {
 
   const steps = ["Model", "Dataset", "Settings", "Review & launch"];
   const canNext = step === 0 ? !!picked : step === 1 ? datasetReady : true;
-  const isPrism = !!picked?.gguf && (PRISM_QUANT_TARGETS.includes(quant) || /bonsai|prism/i.test(picked?.base ?? ""));
+  const lowbitFormats = useQuery({ queryKey: ["lowbit-formats"], queryFn: api.lowbitFormats, staleTime: 600_000 });
+  const isLowBit = !!picked?.gguf;
 
   const modelRow = (key: string, title: string, sub: string, badge: string | null, onClick: () => void, active: boolean) => (
     <button key={key} type="button" onClick={onClick}
@@ -541,8 +542,8 @@ export default function Train() {
                   <optgroup label="llama.cpp">
                     {QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
                   </optgroup>
-                  <optgroup label="PrismML fork (ternary)">
-                    {PRISM_QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
+                  <optgroup label="Sub-bit / ternary (runtime capability)">
+                    {SUBBIT_QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
                   </optgroup>
                 </Select>
               </Field>
@@ -582,13 +583,14 @@ export default function Train() {
             <dt className="text-fg-3">Run</dt><dd>{epochs} epoch(s) · lr {lr || "auto"} · seq {seqLen} · batch {batchSize}×{gradAccum}{packing ? " · packed" : ""}</dd>
             <dt className="text-fg-3">Output</dt><dd>{outputFormat}{outputFormat === "gguf" ? ` (${quant})` : ""}</dd>
           </dl>
-          {isPrism && (
+          {isLowBit && (
             <p className="mt-3 rounded-lg border border-line bg-bg-2 px-3 py-2 text-[12.5px] leading-relaxed text-fg-2">
-              <b className="text-fg">PrismML 1-bit model:</b> the adapter trains with the base frozen at its exact
-              quantized values and serves on the original GGUF via <code className="font-mono">--lora</code>. PTQ1_0/PQ2_0
-              files themselves can&apos;t be expanded by any open tool (the fork&apos;s quantizer refuses), so if this repo
-              only ships PTQ1_0, training stops with that explanation — pick a higher-precision quant file of the model,
-              or merge + requantize output instead of a bare adapter.
+              <b className="text-fg">Low-bit post-quantization training:</b> the quantized base stays frozen
+              at its exact packed values; training learns compensation adapters (and optional packed
+              low-bit residual) on your datasets. No full-precision expansion or re-quantization.
+              Compatibility is decided by the file&apos;s architecture, tensor layout and quantization
+              encoding — verified codecs: {lowbitFormats.data?.verified.join(", ") || "loading…"};
+              unverified formats are refused, not assumed.
             </p>
           )}
           {ftError && <p className="mt-3 text-[13px] text-worst">{ftError}</p>}
@@ -641,8 +643,8 @@ export default function Train() {
               <optgroup label="llama.cpp">
                 {QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
               </optgroup>
-              <optgroup label="PrismML fork (ternary)">
-                {PRISM_QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
+              <optgroup label="Sub-bit / ternary (runtime capability)">
+                {SUBBIT_QUANT_TARGETS.map((q) => <option key={q} value={q}>{q}</option>)}
               </optgroup>
             </Select>
           </Field>

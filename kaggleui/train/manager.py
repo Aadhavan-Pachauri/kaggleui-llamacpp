@@ -58,16 +58,18 @@ def _token_score(a: str, b: str) -> float:
 
 
 def _prefer_gguf(groups: list[dict]) -> dict | None:
-    """Best GGUF file to dequantize from: highest fidelity first. PTQ1_0 last — the Prism
-    quantizer refuses to requantize *from* ptq1_0, so it is only usable when nothing else exists."""
+    """Pick the highest-fidelity verified quantization format, then largest unverified (reported)."""
     if not groups:
         return None
-    order = ["F16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "Q2_K", "PQ2_0", "PTQ1_0"]
-    by_quant = {g["quant"].upper(): g for g in groups}
-    for quant in order:
-        if quant in by_quant:
-            return by_quant[quant]
-    return max(groups, key=lambda g: g.get("size") or 0)
+    from ..lowbit.codecs import FORMATS, canonical_format
+
+    def score(g: dict) -> tuple[int, float, int]:
+        fmt = FORMATS.get(canonical_format(g["quant"].upper()) or "")
+        verified = bool(fmt and fmt.verified)
+        bits = fmt.bits if fmt else 0
+        return (int(verified), bits, g.get("size") or 0)
+
+    return max(groups, key=score)
 
 
 def normalize_datasets(body: dict) -> list[dict]:
@@ -279,7 +281,8 @@ class TrainManager:
         raise RuntimeError(
             f"{base} only ships GGUF weights, which can't be fine-tuned directly, and no matching "
             "safetensors repo was found on Hugging Face. Pick the full-precision repo as the base model; "
-            "the result can still be quantized back to GGUF (including PQ2_0/PTQ1_0 for PrismML models).")
+            "the result can still be exported as GGUF (target quantization limited to formats with "
+            "verified codecs; see /_kui/api/lowbit/formats).")
 
     async def _is_gguf_ref(self, ctx: EngineContext, base: str, hint: bool) -> bool:
         if hint or base.lower().endswith(".gguf"):
@@ -299,12 +302,27 @@ class TrainManager:
         return any(n.endswith(".gguf") for n in names) and not any(n.endswith(".safetensors") for n in names)
 
     def _prism_flavor(self, *refs: str) -> str:
-        return "llama_cpp_prism" if any(
-            hf.is_prism_quant(r) or "bonsai" in r.lower() or "prism" in r.lower() for r in refs) else "llama_cpp"
+        """Runtime selection by quantization capability only (never by publisher/model name)."""
+        from ..lowbit.router import resolve_runtime
+
+        for ref in refs:
+            info = resolve_runtime(ref, available=("llama_cpp", "llama_cpp_prism")) \
+                or self._runtime_for_quant(ref)
+            if info and info.endswith("prism"):
+                return info
+        return "llama_cpp"
+
+    @staticmethod
+    def _runtime_for_quant(ref: str) -> str:
+        from ..lowbit.codecs import canonical_format, format_info
+
+        key = canonical_format(ref)
+        return "llama_cpp_prism" if key and format_info(key)["required_runtime"] == "ternary_kernels" else "llama_cpp"
 
     async def _resolve_gguf_preferred(self, ctx: EngineContext, base: str,
                                       variant: str | None = None) -> tuple[str, str]:
-        """Local GGUF file for dequantize/native paths, preferring a dequantizable quant."""
+        """Local GGUF file for verified low-bit training, selected by quantization capability."""
+        from ..lowbit.codecs import UnsupportedFormat, format_info
         path = Path(base)
         if path.is_file() and path.suffix.lower() == ".gguf":
             return str(path), str(path)
@@ -323,47 +341,46 @@ class TrainManager:
         chosen = next((g for g in groups if g["quant"].upper() == (variant or "").upper()), None) \
             or _prefer_gguf(groups)
         assert chosen is not None
-        if chosen["quant"].upper() == "PTQ1_0":
+        if chosen["quant"].upper() == "PTQ1_0" or not format_info(chosen["quant"])["verified"]:
+            info = format_info(chosen["quant"])
             others = ", ".join(sorted(g["quant"] for g in groups))
-            raise RuntimeError(
-                f"{base} only offers PTQ1_0 here ({others}), and the PrismML quantizer refuses to "
-                "dequantize/requantize FROM ptq1_0 (\"requantizing from type ptq1_0 is disabled\"), so its "
-                "weights can't be expanded for training. Pick a higher-precision file of this model "
-                "(F16/Q8_0/Q6_K…) or its safetensors repo as the base — training then requantizes back to PTQ1_0.")
+            raise UnsupportedFormat(
+                f"Quantization format '{info['name']}' is not verified for universal low-bit "
+                f"training ({info['note']}). Available files: {others}. Verified formats: "
+                f"{', '.join(sorted(k for k, v in __import__('kaggleui.lowbit.codecs', fromlist=['FORMATS']).FORMATS.items() if v.verified))}. "
+                "No full-precision expansion or re-quantization is performed.")
         root = Path(await hf_download(ctx, base, list(chosen["files"]), chosen["size"]))
         first = root / chosen["files"][0]
         return str(first), str(first)
 
     async def _prepare_gguf_for_adapter(self, job: dict, ctx: EngineContext, base: str) -> tuple[str, str]:
-        """Load a GGUF's exact quantized values into HF safetensors for adapter training only.
+        """Stage exact low-bit weights for compensation training via universal format codecs.
 
-        No expanded GGUF file is ever written: gguf-py dequantizes tensors in memory straight
-        into safetensors staging (used to compute gradients), the original GGUF is untouched,
-        and the deliverable is ONLY the LoRA adapter served back on that exact GGUF via --lora.
+        No gguf-py, no Prism-specific libraries, no expanded FP GGUF file: packed tensors are
+        decoded in memory by verified codecs straight into safetensors staging, the original
+        GGUF is untouched, and the deliverable is only a low-bit compensation adapter.
         """
+        from ..lowbit import inspect_gguf
+
         _src, gguf_file = await self._resolve_gguf_preferred(ctx, base)
         if not gguf_file:
-            raise RuntimeError(f"No GGUF file found for {base}; GGUF training needs a GGUF base file.")
+            raise RuntimeError(f"No GGUF file found for {base}; low-bit training needs a GGUF base file.")
+        inspection = await asyncio.to_thread(inspect_gguf, gguf_file)
+        if not inspection["trainable"]:
+            from ..lowbit.codecs import UnsupportedFormat
+
+            raise UnsupportedFormat(inspection["reason"])
         job_dir = Path(job["job_dir"])
         out_dir = job_dir / "hf-model"
         py = await self._python(ctx)
-        _qb, script = await self._tools(ctx, self._prism_flavor(base, gguf_file))
-        gguf_py_dir = str(Path(script).parent / "gguf-py")
-
-        self._on_line(job["id"], f"Loading {Path(gguf_file).name} at its exact quantized values "
-                                 "(base frozen; training a LoRA adapter only — no expanded model is written)")
-        conv_spec = {"kind": "gguf_to_hf", "gguf_path": gguf_file, "output_dir": str(out_dir),
-                     "gguf_py_dir": gguf_py_dir}
-        spec_file = job_dir / "dequantize-spec.json"
-        spec_file.write_text(json.dumps(conv_spec))
-        rc = await run_cmd([py, "-m", "kaggleui.train.worker", str(spec_file)],
+        self._on_line(job["id"], f"Loading {Path(gguf_file).name} at its exact {', '.join(inspection['formats'])} "
+                                 "values via verified low-bit codecs (base frozen; adapter only)")
+        rc = await run_cmd([py, "-m", "kaggleui.lowbit.import_hf", gguf_file, str(out_dir)],
                            env=ctx.env({"PYTHONPATH": worker_pythonpath(ctx)}), on_line=ctx.log)
         if rc != 0 or not (out_dir / "config.json").exists():
             raise RuntimeError(
-                f"Couldn't read the exact values of {Path(gguf_file).name} for adapter training "
-                "(gguf-py has no CPU dequantizer for this tensor type). The GGUF itself was never "
-                "modified; pick a quant file of this model that gguf-py can read, or its "
-                "safetensors repo as the training base.")
+                f"Couldn't stage {Path(gguf_file).name} for adapter training; the GGUF itself was "
+                "never modified. See the log above for the failing tensor/role.")
         return str(out_dir), gguf_file
 
     async def _convert_adapter_to_gguf(self, job: dict, ctx: EngineContext, spec: dict) -> None:

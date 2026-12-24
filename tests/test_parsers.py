@@ -68,7 +68,8 @@ def test_diffusers_files_prefers_fp16_and_skips_root_checkpoints():
 
 def test_resolver():
     assert resolve_hf("text", "a/b-GGUF", "gguf", [], 75).engine == "llama_cpp"
-    assert resolve_hf("text", "prism-ml/Ternary-Bonsai-27B-GGUF", "gguf", [], 75).engine == "llama_cpp_prism"
+    # Runtime capability is selected from the quantization format, never from publisher/model names.
+    assert resolve_hf("text", "any-publisher/any-model-PTQ1_0-GGUF", "gguf", [], 75).engine == "llama_cpp_prism"
     assert resolve_hf("text", "a/b", "transformers", ["safetensors"], 75).engine == "vllm"
     assert resolve_hf("text", "a/b", "transformers", ["safetensors"], 60).engine == "transformers"
     assert resolve_hf("text", "a/b", "transformers", ["safetensors"], None, accelerator="tpu").engine == "vllm"

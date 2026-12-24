@@ -900,7 +900,7 @@ class CatalogService:
             pick = max(ok, key=lambda v: v["size"]) if ok else (variants[0] if variants else None)
             if pick:
                 it["variant"], it["size"] = pick["id"], pick["size"]
-                # The quant decides the runtime: ternary/PQ quants only run correctly on the PrismML fork.
+                # The quant's required runtime capability decides the engine (ternary kernels), not the publisher.
                 if hf.is_prism_quant(pick["id"]):
                     it["engine"] = "llama_cpp_prism"
                 elif it.get("engine") == "llama_cpp_prism":
