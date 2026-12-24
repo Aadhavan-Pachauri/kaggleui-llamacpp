@@ -493,6 +493,8 @@ class TrainManager:
             job["status"] = "done" if rc == 0 else "failed"
             if rc != 0:
                 job["message"] = "Worker exited: " + " | ".join(list(proc.tail)[-3:])
+            else:
+                job["message"] = None
         except Exception as exc:  # noqa: BLE001
             job["status"] = "failed"
             job["message"] = f"{type(exc).__name__}: {exc}"

@@ -207,7 +207,7 @@ async def test_gguf_training_stays_adapter_only(client, state, monkeypatch):
     async def no_wait(*a, **k):
         return False
 
-    monkeypatch.setattr("kaggleui.suspend.wait_for_models", no_wait)
+    monkeypatch.setattr(mgr.suspend_mod, "wait_for_models", no_wait)
 
     r = client.post("/_kui/api/train/finetune", headers=_admin(state), json={
         "base_model": "dealignai/Bonsai-2.5-27B-UNCENSORED-GGUF", "gguf": True,
