@@ -21,6 +21,8 @@ Optional secrets (Modal → Secrets → create `kaggleui`):
 
 from __future__ import annotations
 
+import os
+
 import modal
 
 app = modal.App("kaggleui")
@@ -32,10 +34,17 @@ image = (
     .apt_install("git", "build-essential", "cmake", "ninja-build", "ccache", "zstd", "curl")
     .pip_install(
         "fastapi", "uvicorn[standard]", "httpx", "websockets", "huggingface_hub>=0.24",
-        "psutil", "pyyaml", "python-multipart", "pydantic>=2", "nvidia-ml-py",
+        "psutil", "pyyaml", "python-multipart", "pydantic>=2", "nvidia-ml-py", "numpy>=1.24",
     )
     .add_local_python_source("kaggleui")
 )
+
+# Pick the GPU via MODAL_GPU (set by the local launcher UI or in your shell):
+#   cpu (free, no card needed) | T4 | L4 | A10G | L40S | A100-40GB | A100-80GB
+# Paid GPUs require a payment method on Modal; cpu lets you deploy the panel immediately.
+_gpu = (os.environ.get("MODAL_GPU") or "L4").strip()
+gpu = None if _gpu.lower() in ("cpu", "none", "") else _gpu
+_scaledown = int(os.environ.get("MODAL_SCALEDOWN") or 600)
 
 # No Modal secrets are referenced by default, so `modal deploy` works before any secret
 # exists. To inject env secrets (HF_TOKEN, KAGGLE_API_TOKEN, ...), create one first:
@@ -43,8 +52,8 @@ image = (
 # then add `secrets=[modal.Secret.from_name("kaggleui")]` to the @app.function below.
 
 
-@app.function(image=image, volumes={"/data": volume}, gpu="L4", timeout=86400,
-              scaledown_window=600)
+@app.function(image=image, volumes={"/data": volume}, gpu=gpu, timeout=86400,
+              scaledown_window=_scaledown)
 @modal.asgi_app()
 def web():
     import os

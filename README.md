@@ -98,6 +98,17 @@ These new audio adapters are **experimental and have not been verified with real
 - **Stop button** (top bar ⏻): saves everything with a live progress bar (snapshot → zip → upload), then stops the server itself — turn the notebook off. Next session (same or new notebook) one command restores it all: `bash restore.sh` when S3 env keys are present, or `bash restore.sh <you>/kaggleui-system <you>/kaggleui-models` for Kaggle Datasets.
   **Which key is for what:** KaggleUI API key = external apps calling your models (`/v1`) only, unrelated to backups · `KAGGLE_API_TOKEN` = publishing Kaggle Dataset backups · `KAGGLEUI_S3_*` (endpoint/bucket/access/secret/region) = your S3-compatible backup storage · `CF_TUNNEL_TOKEN` = Cloudflare Zero Trust tunnel hostname only · `HF_TOKEN` = gated Hugging Face models. Reading mounted Kaggle Datasets needs no key; S3 restore reads the same `KAGGLEUI_S3_*` names from Kaggle Secrets automatically.
 
+## Local launcher UI (run from your Mac)
+
+Always-local control panel for repeatable deploys, with the **entire terminal streamed live**:
+
+```bash
+python3 -m kaggleui.local_ui     # or: kaggleui-local
+# open http://127.0.0.1:8891
+```
+
+Pick a GPU (including `cpu`, which works on Modal without a payment method), press **Run modal deploy**, and watch `modal deploy modal_app.py` stream line-by-line in the browser. Press Run again as often as you like — every run is logged with its full output and exit code. The same panel has Modal setup/install/logs presets, a custom-command runner, and copy-ready cells for Kaggle, Colab, Paperspace and restore commands. It binds to `127.0.0.1` only (no tunnel).
+
 ## Run it on Modal (serverless GPU)
 
 Deploy the whole panel as a Modal web endpoint with a GPU attached and a persistent volume — no notebook sessions to babysit:
