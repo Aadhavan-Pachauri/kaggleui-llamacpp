@@ -37,14 +37,14 @@ image = (
     .add_local_python_source("kaggleui")
 )
 
-try:
-    _secrets = [modal.Secret.from_name("kaggleui", required=False)]
-except Exception:  # noqa: BLE001 - older modal versions without required=
-    _secrets = [modal.Secret.from_name("kaggleui")]
+# No Modal secrets are referenced by default, so `modal deploy` works before any secret
+# exists. To inject env secrets (HF_TOKEN, KAGGLE_API_TOKEN, ...), create one first:
+#   modal secret create kaggleui HF_TOKEN=hf_...
+# then add `secrets=[modal.Secret.from_name("kaggleui")]` to the @app.function below.
 
 
 @app.function(image=image, volumes={"/data": volume}, gpu="L4", timeout=86400,
-              scaledown_window=600, secrets=_secrets)
+              scaledown_window=600)
 @modal.asgi_app()
 def web():
     import os
