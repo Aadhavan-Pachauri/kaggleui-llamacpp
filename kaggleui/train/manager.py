@@ -334,12 +334,12 @@ class TrainManager:
         first = root / chosen["files"][0]
         return str(first), str(first)
 
-    async def _dequantize_to_hf(self, job: dict, ctx: EngineContext, base: str) -> tuple[str, str]:
-        """GGUF -> HF safetensors dir at the file's exact quantized values (base stays frozen).
+    async def _prepare_gguf_for_adapter(self, job: dict, ctx: EngineContext, base: str) -> tuple[str, str]:
+        """Load a GGUF's exact quantized values into HF safetensors for adapter training only.
 
-        First tries direct conversion (gguf-py expands quantized tensors in memory — the GGUF
-        file itself is never modified or converted). Falls back to llama-quantize F16 for
-        tensor types gguf-py cannot expand.
+        No expanded GGUF file is ever written: gguf-py dequantizes tensors in memory straight
+        into safetensors staging (used to compute gradients), the original GGUF is untouched,
+        and the deliverable is ONLY the LoRA adapter served back on that exact GGUF via --lora.
         """
         _src, gguf_file = await self._resolve_gguf_preferred(ctx, base)
         if not gguf_file:
@@ -350,51 +350,20 @@ class TrainManager:
         _qb, script = await self._tools(ctx, self._prism_flavor(base, gguf_file))
         gguf_py_dir = str(Path(script).parent / "gguf-py")
 
-        async def convert(src_file: str) -> bool:
-            conv_spec = {"kind": "gguf_to_hf", "gguf_path": src_file, "output_dir": str(out_dir),
-                         "gguf_py_dir": gguf_py_dir}
-            spec_file = job_dir / "dequantize-spec.json"
-            spec_file.write_text(json.dumps(conv_spec))
-            rc = await run_cmd([py, "-m", "kaggleui.train.worker", str(spec_file)],
-                               env=ctx.env({"PYTHONPATH": worker_pythonpath(ctx)}), on_line=ctx.log)
-            return rc == 0 and (out_dir / "config.json").exists()
-
         self._on_line(job["id"], f"Loading {Path(gguf_file).name} at its exact quantized values "
-                                 "(base frozen; the adapter trains on top — no converted copy is kept)")
-        if await convert(gguf_file):
-            self._on_line(job["id"], f"Converted GGUF weights to {out_dir} for training")
-            return str(out_dir), gguf_file
-
-        # Fallback for tensor types gguf-py can't expand: dequantize to F16 with the quantizer binary.
-        flavor = self._prism_flavor(base, gguf_file)
-        qbin, _script = await self._tools(ctx, flavor)
-        f16 = job_dir / "dequantized-f16.gguf"
-        self._on_line(job["id"], "Direct conversion unavailable for some tensors; dequantizing via "
-                                 f"the {'PrismML' if flavor.endswith('prism') else 'llama.cpp'} quantizer…")
-        tail: deque[str] = deque(maxlen=30)
-
-        def capture(line: str) -> None:
-            tail.append(line)
-            ctx.log(line)
-
-        rc = await run_cmd([qbin, "--allow-requantize", gguf_file, str(f16), "F16"], on_line=capture)
-        if rc != 0:
-            if any("requantizing from type" in line or "no dequantization available" in line for line in tail):
-                raise RuntimeError(
-                    f"The fork's CPU quantizer has no dequantizer for {Path(gguf_file).name}'s "
-                    "1-bit/ternary type (PTQ1_0/PQ2_0 exist only as CUDA inference kernels there, "
-                    "and gguf-py has no PTQ reader either), so its exact values can't be expanded "
-                    "for training. Train from a higher-precision file of this model "
-                    "(F16/Q8_0/Q6_K…) or its safetensors repo instead — the result still "
-                    "requantizes back to PTQ1_0/PQ2_0, and adapters trained on a quantized file "
-                    "serve on that same untouched file.")
-            raise RuntimeError(f"Dequantization failed (exit {rc}); see the log above")
-        ok = await convert(str(f16))
-        f16.unlink(missing_ok=True)
-        if not ok:
-            raise RuntimeError("GGUF→HF conversion failed (see log). Supported: llama/qwen-family "
-                               "architectures with BPE tokenizers.")
-        self._on_line(job["id"], f"Converted GGUF weights to {out_dir} for training")
+                                 "(base frozen; training a LoRA adapter only — no expanded model is written)")
+        conv_spec = {"kind": "gguf_to_hf", "gguf_path": gguf_file, "output_dir": str(out_dir),
+                     "gguf_py_dir": gguf_py_dir}
+        spec_file = job_dir / "dequantize-spec.json"
+        spec_file.write_text(json.dumps(conv_spec))
+        rc = await run_cmd([py, "-m", "kaggleui.train.worker", str(spec_file)],
+                           env=ctx.env({"PYTHONPATH": worker_pythonpath(ctx)}), on_line=ctx.log)
+        if rc != 0 or not (out_dir / "config.json").exists():
+            raise RuntimeError(
+                f"Couldn't read the exact values of {Path(gguf_file).name} for adapter training "
+                "(gguf-py has no CPU dequantizer for this tensor type). The GGUF itself was never "
+                "modified; pick a quant file of this model that gguf-py can read, or its "
+                "safetensors repo as the training base.")
         return str(out_dir), gguf_file
 
     async def _convert_adapter_to_gguf(self, job: dict, ctx: EngineContext, spec: dict) -> None:
@@ -421,10 +390,10 @@ class TrainManager:
         job["engine"] = "llama_cpp_prism" if self._prism_flavor(base_ref).endswith("prism") else "llama_cpp"
 
     async def _run_native(self, job: dict, spec: dict, ctx: EngineContext, base: str) -> None:
-        """llama-finetune on the GGUF itself (F16), then requantize. Raises _NativeTooBig if it cannot fit."""
+        """llama-finetune on FP GGUF only (F16/F32). Quantized GGUFs stay frozen — no expanding/shrinking."""
         _src, gguf_file = await self._resolve_gguf_preferred(ctx, base, spec.get("variant"))
         if not gguf_file:
-            raise RuntimeError("Native llama.cpp training needs a GGUF base model "
+            raise RuntimeError("Native llama.cpp training needs an F16/F32 GGUF base model "
                                "(this reference has no .gguf file).")
         flavor = self._prism_flavor(base, gguf_file, spec.get("quant") or "")
         job["engine"] = flavor
@@ -495,20 +464,9 @@ class TrainManager:
         self._procs.pop(job["id"], None)
         if rc != 0:
             raise RuntimeError(f"llama-finetune exited ({rc}): " + " | ".join(list(proc.tail)[-3:]))
-        quant = str(spec.get("quant") or "Q4_K_M").upper()
-        if quant == "F16":
-            out_gguf = job_dir / "model-F16.gguf"
-            out_raw.replace(out_gguf)
-        else:
-            q_flavor = "llama_cpp_prism" if hf.is_prism_quant(quant) else "llama_cpp"
-            qqbin, _s = await self._tools(ctx, q_flavor)
-            out_gguf = job_dir / f"model-{quant}.gguf"
-            self._on_line(job["id"], f"Quantizing trained model to {quant}")
-            rc = await run_cmd([qqbin, str(out_raw), str(out_gguf), quant], on_line=ctx.log)
-            if rc != 0:
-                raise RuntimeError(f"Requantization to {quant} failed (exit {rc})")
-            out_raw.unlink(missing_ok=True)
-            job["engine"] = q_flavor
+        # FP GGUF in -> FP GGUF out; never shrink/re-quantize the trained result.
+        out_gguf = job_dir / "trained.gguf"
+        out_raw.replace(out_gguf)
         job["output_gguf"] = str(out_gguf)
         job["output"] = str(out_gguf)
 
@@ -620,39 +578,44 @@ class TrainManager:
                 await suspend_mod.wait_for_models(self.state.paths, lambda m: self._on_line(job["id"], m))
                 is_gguf = await self._is_gguf_ref(ctx0, base, bool(spec.get("gguf_hint")))
                 job["gguf"] = is_gguf
-                effective = backend
-                if backend == "auto" and is_gguf:
-                    effective = "llama"
-                if effective == "llama":
-                    try:
-                        await self._run_native(job, spec, ctx0, base)
-                        job["status"] = "done"
-                        job["finished_at"] = time.time()
-                        self.state.bus.publish("train", self.public(job))
-                        return
-                    except _NativeTooBig as exc:
-                        self._on_line(job["id"], f"Native llama.cpp training won't fit here ({exc}). "
-                                                 "Falling back to training on the GGUF's own dequantized weights (QLoRA).")
-                        effective = "hf"
-                # HF-family paths (safetensors base, twin resolution, or dequantized GGUF weights).
+                # GGUF / 1-bit path: LittleBit-style post-quantization training — keep the quantized
+                # factors frozen at their exact low-bit values and train only compensation / LoRA
+                # adapters on top. Never expand the base to FP, never shrink it back, never use a twin.
+                if is_gguf and backend == "llama" and method == "full":
+                    raise ValueError(
+                        "Full fine-tuning cannot write gradients into quantized 1-bit/sub-bit tensors. "
+                        "Choose QLoRA/LoRA (auto) for a frozen-base adapter trained on the exact quantized values.")
                 if is_gguf:
-                    if backend in ("hf", "unsloth"):
-                        try:
-                            resolved = await self._resolve_base(ctx0, base)
-                            spec["base_model"] = resolved
-                            job["resolved_base"] = resolved
-                            self._on_line(job["id"], f"Training the safetensors original {resolved} (base was GGUF {base})")
-                        except RuntimeError:
-                            resolved, gguf_file = await self._dequantize_to_hf(job, ctx0, base)
-                            spec["base_model"] = resolved
-                            job["resolved_base"] = resolved
-                            job["adapter_base"] = gguf_file
-                    else:  # auto (native diverted): train on the GGUF's own dequantized weights
-                        resolved, gguf_file = await self._dequantize_to_hf(job, ctx0, base)
-                        spec["base_model"] = resolved
-                        job["resolved_base"] = resolved
-                        job["adapter_base"] = gguf_file
+                    effective = "hf"
+                    spec["method"] = "qlora" if method in ("qlora", "lora", "full") else method
+                    spec["output_format"] = "adapter"
+                    output_format = "adapter"
+                    spec["quant"] = None
+                    job["quant"] = None
+                    job["output_format"] = "adapter"
+                    self._on_line(job["id"], "Post-quantization (LittleBit-style) training: quantized base "
+                                             "frozen, training LoRA compensation adapters on the exact "
+                                             "quantized values — no expanded model, no re-quantization.")
+                    resolved, gguf_file = await self._prepare_gguf_for_adapter(job, ctx0, base)
+                    spec["base_model"] = resolved
+                    job["resolved_base"] = resolved
+                    job["adapter_base"] = gguf_file
                 else:
+                    # F16/F32 GGUF or safetensors: native full FT (FP in -> FP out) or HF/Unsloth training.
+                    effective = backend
+                    if effective == "auto":
+                        effective = "llama" if base.lower().endswith(".gguf") else "hf"
+                    if effective == "llama":
+                        try:
+                            await self._run_native(job, spec, ctx0, base)
+                            job["status"] = "done"
+                            job["finished_at"] = time.time()
+                            self.state.bus.publish("train", self.public(job))
+                            return
+                        except _NativeTooBig as exc:
+                            self._on_line(job["id"], f"Native llama.cpp training won't fit here ({exc}). "
+                                                     "Falling back to the Hugging Face Trainer.")
+                            effective = "hf"
                     resolved = await self._resolve_base(ctx0, base)
                     spec["base_model"] = resolved
                     job["resolved_base"] = resolved

@@ -187,6 +187,45 @@ def test_ensure_kaggle_json_from_legacy_pair(tmp_path, monkeypatch):
     assert json.loads((tmp_path / ".kaggle" / "kaggle.json").read_text()) == {}
 
 
+async def test_gguf_training_stays_adapter_only(client, state, monkeypatch):
+    from kaggleui.train import manager as mgr
+
+    called = {}
+
+    async def fake_prepare_gguf(self, job, ctx, base):
+        called["prepare"] = base
+        return "/tmp/hf-staging", "/data/bonsai-PTQ1_0.gguf"
+
+    async def fake_run(self, job, spec):
+        called["spec"] = spec
+
+    monkeypatch.setattr(mgr.TrainManager, "_prepare_gguf_for_adapter", fake_prepare_gguf)
+    monkeypatch.setattr(mgr.TrainManager, "_run", fake_run)
+    monkeypatch.setattr(mgr.TrainManager, "_convert_adapter_to_gguf", lambda *a, **k: None)
+    monkeypatch.setattr(mgr.TrainManager, "_resolve_base", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not look for a twin")))
+    monkeypatch.setattr(mgr.TrainManager, "_run_native", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not expand to FP")))
+    async def no_wait(*a, **k):
+        return False
+
+    monkeypatch.setattr("kaggleui.suspend.wait_for_models", no_wait)
+
+    r = client.post("/_kui/api/train/finetune", headers=_admin(state), json={
+        "base_model": "dealignai/Bonsai-2.5-27B-UNCENSORED-GGUF", "gguf": True,
+        "method": "full", "dataset": {"id": "x/y"}, "output_format": "adapter"})
+    assert r.status_code == 200, r.text
+    for _ in range(300):
+        cur = next(j for j in client.get("/_kui/api/train", headers=_admin(state)).json()
+                   if j["id"] == r.json()["id"])
+        if cur["status"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert cur["status"] == "done", (cur, client.get(f"/_kui/api/train/{cur['id']}/logs", headers=_admin(state)).json()["lines"][-8:])
+    assert called["spec"]["method"] == "qlora"
+    assert called["spec"]["output_format"] == "adapter"
+    assert called["spec"]["quant"] is None
+    assert cur["adapter_base"] == "/data/bonsai-PTQ1_0.gguf"
+
+
 def test_sigv4_headers_structure_and_stability():
     from datetime import datetime, timezone
 
