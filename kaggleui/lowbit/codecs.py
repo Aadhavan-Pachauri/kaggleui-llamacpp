@@ -282,6 +282,61 @@ _UB1 = _subbit_codec(1, (-1, 1))
 _T2 = _subbit_codec(2, (-1, 0, 1))
 
 
+def _q1_g128_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """1-bit blocks of 128: sign bit + a shared fp16 scale (1.125 bits/weight)."""
+    flat = np.asarray(x, dtype=np.float32).reshape(-1)
+    n = (len(flat) + 127) // 128
+    padded = np.zeros(n * 128, dtype=np.float32)
+    padded[:len(flat)] = flat
+    blocks = padded.reshape(n, 128)
+    scale = np.maximum(np.max(np.abs(blocks), axis=1), 1e-12).astype(np.float32)
+    codes = (blocks >= 0).astype(np.int8)
+    return codes.reshape(x.shape), scale
+
+
+def _q1_g128_dequantize(codes: np.ndarray, scale: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    flat = np.asarray(codes, dtype=np.float32).reshape(-1)
+    n = len(scale)
+    padded = np.zeros(n * 128, dtype=np.float32)
+    padded[:len(flat)] = flat
+    vals = (padded.reshape(n, 128) * 2.0 - 1.0) * np.asarray(scale, dtype=np.float32)[:, None]
+    return vals.reshape(-1)[:int(np.prod(shape))].reshape(shape)
+
+
+def _q1_g128_pack(codes: np.ndarray, scale: np.ndarray) -> bytes:
+    flat = np.asarray(codes, dtype=np.int8).reshape(-1)
+    n = len(scale)
+    padded = np.zeros(n * 128, dtype=np.uint8)
+    padded[:len(flat)] = np.asarray(flat, dtype=np.uint8) & 1
+    blocks = padded.reshape(n, 128)
+    out = bytearray()
+    for i in range(n):
+        out += np.float16(np.float32(scale[i])).tobytes()
+        bits = blocks[i]
+        for byte_i in range(16):
+            b = 0
+            for bit in range(8):
+                b |= int(bits[byte_i * 8 + bit]) << bit
+            out.append(b)
+    return bytes(out)
+
+
+def _q1_g128_unpack(raw: bytes, shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+    count = int(np.prod(shape))
+    n = (count + 127) // 128
+    codes = np.empty((n, 128), dtype=np.int8)
+    scales = np.empty(n, dtype=np.float32)
+    off = 0
+    for i in range(n):
+        scales[i] = float(np.frombuffer(raw[off:off + 2], dtype=np.float16)[0])
+        payload = raw[off + 2:off + 18]
+        for byte_i, byte in enumerate(payload):
+            for bit in range(8):
+                codes[i, byte_i * 8 + bit] = (byte >> bit) & 1
+        off += 18
+    return codes.reshape(-1)[:count].reshape(shape), scales
+
+
 def _identity_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     arr = np.asarray(x, dtype=np.float32)
     return arr, np.ones(1, dtype=np.float32)
@@ -336,6 +391,10 @@ FORMATS: dict[str, QuantFormat] = {
     "T2": QuantFormat("T2", 2.0, True, required_runtime="subbit_packed",
                       note="Row-scaled 2-bit ternary {-1,0,+1} packed weights (KaggleUI universal format)",
                       quantize=_T2[0], dequantize=_T2[1], pack=_T2[2], unpack=_T2[3]),
+    "Q1_0": QuantFormat("Q1_0", 1.125, True, required_runtime="q1_g128_kernels",
+                        note="GGUF Q1_0_g128: 128-weight blocks of binary sign bits + fp16 scale (1.125 bpw)",
+                        quantize=_q1_g128_quantize, dequantize=_q1_g128_dequantize,
+                        pack=_q1_g128_pack, unpack=_q1_g128_unpack),
 }
 
 # Known formats without a tested universal decoder: they are detected by type name, never
@@ -360,7 +419,7 @@ TYPE_ID_TO_FORMAT: dict[int, str] = {
     12: "Q6_K", 13: "Q8_K", 14: "IQ2_XXS", 15: "IQ2_XS", 16: "IQ3_XXS",
     17: "IQ1_S", 18: "IQ4_NL", 19: "IQ3_S", 20: "IQ2_S", 21: "IQ4_XS",
     22: "F32", 23: "F16", 26: "F32", 27: "IQ1_M", 28: "BF16",
-    29: "TQ1_0", 30: "TQ2_0", 31: "MXFP4",
+    29: "TQ1_0", 30: "TQ2_0", 31: "MXFP4", 41: "Q1_0",
 }
 
 

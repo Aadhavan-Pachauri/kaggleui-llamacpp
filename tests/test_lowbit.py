@@ -131,12 +131,48 @@ def test_gguf_metadata_arrays_parse(tmp_path):
 
 
 def test_custom_ggml_type_is_detected_and_refused(tmp_path):
-    path = tmp_path / "custom41.gguf"
-    _build_synthetic_gguf(path, tensor_types=(41, 1))  # observed Bonsai Q1_0 type id
+    path = tmp_path / "custom99.gguf"
+    _build_synthetic_gguf(path, tensor_types=(99, 1))  # unknown custom type id
     info = inspect_gguf(path)
     assert info["trainable"] is False
-    assert "CUSTOM:41" in info["reason"]
-    assert info["quant_types"] == {"CUSTOM:41": 1, "F16": 1}
+    assert "CUSTOM:99" in info["reason"]
+    assert info["quant_types"] == {"CUSTOM:99": 1, "F16": 1}
+
+
+def test_q1_0_g128_layout_matches_real_bonsai_blocks(tmp_path):
+    """Observed layout from prism-ml/Bonsai-27B Q1_0_g128 (ggml type 41):
+    fp16 scale + 16 bytes of LSB-first sign bits for 128 weights."""
+    import struct
+
+    from kaggleui.lowbit.codecs import decode_tensor
+
+    # First real block bytes from Bonsai-27B-Q1_0.gguf: scale 0.011536, bits [135,152,131,119,...]
+    first = struct.pack("<e", np.float16(0.011536)) + bytes([135, 152, 131, 119] + [0] * 12)
+    vals = decode_tensor(first, (128,), 41)
+    assert vals.shape == (128,)
+    assert np.allclose(np.abs(vals), float(np.float16(0.011536)))
+    # Byte 135 = 0b10000111 -> bit0=1(+), bit1=1(+), bit2=1(+), bit3=0(-), bit7=1(+)
+    assert np.sign(vals[:4]).tolist() == [1.0, 1.0, 1.0, -1.0]
+
+    # Type 41 is recognised as Q1_0 and accepted for training (no F16/expansion).
+    path = tmp_path / "bonsai-like.gguf"
+    _build_synthetic_gguf(path, tensor_types=(41, 1), type_names=("output.weight", "output_norm.weight"))
+    info = inspect_gguf(path)
+    assert info["trainable"] is True
+    assert "Q1_0" in info["formats"]
+    assert resolve_runtime(41, available=("llama_cpp", "llama_cpp_prism")) == "llama_cpp_prism"
+    assert resolve_runtime(41, available=("llama_cpp",)) is None
+
+
+def test_q1_0_roundtrip_encoder():
+    from kaggleui.lowbit.codecs import decode_tensor, encode_tensor
+
+    rng = np.random.default_rng(11)
+    w = rng.normal(0, 0.5, (4, 128)).astype(np.float32)
+    raw = encode_tensor(w, "Q1_0")
+    assert len(raw) == 4 * 18  # 1.125 bits/weight
+    back = decode_tensor(raw, w.shape, "Q1_0")
+    assert back.shape == w.shape and np.allclose(np.abs(back), np.repeat(np.max(np.abs(w), axis=1), 128).reshape(w.shape), atol=1e-2)
 
 
 def test_runtime_dispatch_uses_capability_not_publisher():

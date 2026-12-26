@@ -13,7 +13,7 @@ GGML_TYPES: dict[int, str] = {
     12: "Q6_K", 13: "Q8_K", 14: "IQ2_XXS", 15: "IQ2_XS", 16: "IQ3_XXS",
     17: "IQ1_S", 18: "IQ4_NL", 19: "IQ3_S", 20: "IQ2_S", 21: "IQ4_XS",
     22: "I8", 23: "I16", 24: "I32", 25: "I64", 26: "F64", 27: "IQ1_M",
-    28: "BF16", 29: "TQ1_0", 30: "TQ2_0", 31: "MXFP4",
+    28: "BF16", 29: "TQ1_0", 30: "TQ2_0", 31: "MXFP4", 41: "Q1_0",
 }
 
 _KV_SIZES: dict[int, int] = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
@@ -143,7 +143,7 @@ _TYPE_SIZES: dict[int, tuple[int, int]] = {
     11: (256, 176), 12: (256, 210), 13: (256, 292), 14: (256, 50), 15: (256, 54),
     16: (256, 46), 17: (256, 34), 18: (32, 18), 19: (256, 62), 20: (256, 54),
     21: (256, 110), 22: (1, 1), 23: (1, 2), 24: (1, 4), 25: (1, 8), 26: (1, 8),
-    27: (256, 42), 28: (1, 2), 29: (256, 74), 30: (256, 74),
+    27: (256, 42), 28: (1, 2), 29: (256, 74), 30: (256, 74), 41: (128, 18),
 }
 
 
@@ -175,7 +175,9 @@ def detect_tensor_layout(names: list[str]) -> dict:
                 if m:
                     layers.add(int(m.group(1)))
                 break
-    compatible = counts.get("attention.q", 0) > 0 or counts.get("mlp.gate", 0) > 0 or counts.get("embedding", 0) > 0
+    compatible = any(counts.get(role, 0) > 0 for role in
+                     ("attention.q", "attention.k", "attention.v", "attention.o", "mlp.gate", "mlp.up",
+                      "mlp.down", "embedding", "output"))
     return {"compatible": compatible, "roles": counts, "layer_count": len(layers) or None}
 
 

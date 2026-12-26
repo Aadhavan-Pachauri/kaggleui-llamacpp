@@ -83,7 +83,9 @@ These new audio adapters are **experimental and have not been verified with real
   dispatch, packed decoders/encoders, frozen-base compensation training, optional genuine low-bit
   packed-residual optimization, and independent adapter / quantized-weight exporters.
   **Verified formats (numerical + gradient + inference gated in `tests/test_lowbit.py`):**
-  F32, F16, BF16, Q8_0, Q4_0, Q4_1, UB1 (1-bit binary {-1,+1}), T2 (2-bit ternary {-1,0,+1}).
+  F32, F16, BF16, Q8_0, Q4_0, Q4_1, UB1 (1-bit binary {-1,+1}), T2 (2-bit ternary {-1,0,+1}),
+  Q1_0 (GGUF Q1_0_g128: 128-weight blocks of sign bits + fp16 scale, 1.125 bpw — the format used by
+  Bonsai-27B-Q1_0.gguf, decoded straight from the packed 1-bit blocks for frozen-base training).
   Other GGML/quants and custom fork types are detected and **refused** with their format id and
   required runtime capability — no silent FP expansion, no re-quantization, and no claim of
   universal compatibility. `GET /_kui/api/lowbit/formats` reports the live verified/unverified

@@ -110,7 +110,7 @@ def verify_format(fmt: str, *, seed: int = 0) -> dict:
     x = rng.normal(0, 1, (4, shape[1])).astype(np.float32)
     w = rng.normal(0, 0.5, shape).astype(np.float32)
     tol = {"F32": 1e-6, "F16": 1e-2, "BF16": 5e-2, "Q8_0": 0.05, "Q4_0": 0.5,
-           "Q4_1": 0.4, "UB1": 2.0, "T2": 1.5}.get(fmt)
+           "Q4_1": 0.4, "UB1": 2.0, "T2": 1.5, "Q1_0": 2.5}.get(fmt)
     if tol is None:
         return {"format": fmt, "passed": False, "reason": "no numerical tolerance defined for this format"}
     try:

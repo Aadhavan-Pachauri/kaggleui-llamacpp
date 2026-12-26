@@ -7,7 +7,7 @@ from .codecs import canonical_format, format_info
 # Runtime capabilities (not product names). A runtime advertises which kernel sets it implements.
 RUNTIME_CAPABILITIES: dict[str, frozenset[str]] = {
     "llama_cpp": frozenset({"uniform_quant", "subbit_packed"}),
-    "llama_cpp_prism": frozenset({"uniform_quant", "subbit_packed", "ternary_kernels"}),
+    "llama_cpp_prism": frozenset({"uniform_quant", "subbit_packed", "ternary_kernels", "q1_g128_kernels"}),
 }
 
 
