@@ -35,6 +35,7 @@ def map_tensor_name(name: str) -> str | None:
     i, rest = m.group(1), m.group(2)
     roles = {
         "attn_norm.weight": f"model.layers.{i}.input_layernorm.weight",
+        "post_attention_norm.weight": f"model.layers.{i}.post_attention_layernorm.weight",
         "ffn_norm.weight": f"model.layers.{i}.post_attention_layernorm.weight",
         "attn_q.weight": f"model.layers.{i}.self_attn.q_proj.weight",
         "attn_k.weight": f"model.layers.{i}.self_attn.k_proj.weight",
@@ -45,6 +46,16 @@ def map_tensor_name(name: str) -> str | None:
         "ffn_gate.weight": f"model.layers.{i}.mlp.gate_proj.weight",
         "ffn_up.weight": f"model.layers.{i}.mlp.up_proj.weight",
         "ffn_down.weight": f"model.layers.{i}.mlp.down_proj.weight",
+        # hybrid linear-attention (qwen35) tensors
+        "attn_qkv.weight": f"model.layers.{i}.linear_attn.in_proj_qkv.weight",
+        "attn_gate.weight": f"model.layers.{i}.linear_attn.in_proj_z.weight",
+        "ssm_alpha.weight": f"model.layers.{i}.linear_attn.in_proj_a.weight",
+        "ssm_beta.weight": f"model.layers.{i}.linear_attn.in_proj_b.weight",
+        "ssm_conv1d.weight": f"model.layers.{i}.linear_attn.conv1d.weight",
+        "ssm_dt.bias": f"model.layers.{i}.linear_attn.dt_bias",
+        "ssm_a": f"model.layers.{i}.linear_attn.A_log",
+        "ssm_norm.weight": f"model.layers.{i}.linear_attn.norm.weight",
+        "ssm_out.weight": f"model.layers.{i}.linear_attn.out_proj.weight",
     }
     return roles.get(rest)
 
@@ -107,6 +118,12 @@ def decode_gguf_to_hf(gguf_path: str | Path, out_dir: str | Path,
             f.seek(header.data_offset + tensor.offset)
             raw = f.read(tensor.n_bytes)
             arr = decode_tensor(raw, tensor.shape, tensor.type_id)
+            if hf_name.endswith("linear_attn.conv1d.weight"):
+                # GGUF (kernel, channels) -> torch Conv1d (channels, 1, kernel)
+                arr = np.ascontiguousarray(arr.T[:, None, :])
+            elif arr.ndim == 2:
+                # GGUF stores linear/embedding matrices as (in, out); HF expects (out, in).
+                arr = np.ascontiguousarray(arr.T)
             nbytes = arr.size * 2  # bfloat16 staging
             if state and shard_size + nbytes > max_shard:
                 flush()

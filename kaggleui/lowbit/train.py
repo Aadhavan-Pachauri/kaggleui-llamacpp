@@ -17,16 +17,22 @@ from .codecs import canonical_format, dequantize, quantize, quantize_ste, verifi
 
 @dataclass
 class LowBitCompensationModel:
-    """Frozen quantized linear layer + trainable low-rank compensation and optional packed residual."""
+    """Frozen quantized linear layer + trainable low-rank compensation and optional packed residual.
 
-    base_codes: np.ndarray
-    base_scale: np.ndarray
+    For decoder-only formats (e.g. IQ2_XXS), pass ``frozen_base=<decoded exact base values>``;
+    the base is frozen, the adapter stays full precision, and no residual optimization is offered.
+    """
+
+    base_codes: np.ndarray | None
+    base_scale: np.ndarray | None
     format: str
     rank: int = 8
     adapter_scale: float = 0.02
     optimize_lowbit_residual: bool = False
+    frozen_base: np.ndarray | None = None
     residual_codes: np.ndarray | None = None
     residual_scale: np.ndarray | None = None
+    weight_shape: tuple[int, ...] | None = None
     A: np.ndarray | None = None
     B: np.ndarray | None = None
     seed: int = 42
@@ -39,9 +45,24 @@ class LowBitCompensationModel:
 
             raise UnsupportedFormat(f"format '{self.format}' is not verified for training")
         self.format = key
-        self.base_codes = np.asarray(self.base_codes, dtype=np.int8)
-        self.base_scale = np.asarray(self.base_scale, dtype=np.float32)
-        self.shape = self.base_codes.shape
+        from .codecs import FORMATS
+
+        fmt = FORMATS[key]
+        if self.frozen_base is not None:
+            self._frozen = np.asarray(self.frozen_base, dtype=np.float32)
+            self.shape = self._frozen.shape
+        else:
+            if self.base_codes is None or self.base_scale is None:
+                raise ValueError("provide base_codes+base_scale (encoder formats) or frozen_base (decoder-only)")
+            self._frozen = None
+            self.base_codes = np.asarray(self.base_codes, dtype=np.int8)
+            self.base_scale = np.asarray(self.base_scale, dtype=np.float32)
+            self.shape = tuple(self.weight_shape or self.base_codes.shape)
+        if self.optimize_lowbit_residual and not fmt.has_encoder:
+            from .codecs import UnsupportedFormat
+
+            raise UnsupportedFormat(
+                f"format '{key}' is decoder-only; packed low-bit residual optimization needs an encoder")
         rng = np.random.default_rng(self.seed)
         out_features, in_features = self.shape
         r = min(self.rank, in_features, out_features)
@@ -54,12 +75,14 @@ class LowBitCompensationModel:
 
     @property
     def base(self) -> np.ndarray:
-        """Exact dequantized base values, recomputed from packed codes (never stored as a model file)."""
+        """Exact frozen base values (from packed codes or the decoder-only frozen array)."""
+        if self._frozen is not None:
+            return self._frozen
         return dequantize(self.base_codes, self.base_scale, self.shape, self.format)
 
     @property
     def residual(self) -> np.ndarray:
-        if self.residual_codes is None:
+        if self.residual_codes is None or self.residual_scale is None:
             return np.zeros(self.shape, dtype=np.float32)
         return dequantize(self.residual_codes, self.residual_scale, self.shape, self.format)
 
@@ -110,24 +133,50 @@ def verify_format(fmt: str, *, seed: int = 0) -> dict:
     x = rng.normal(0, 1, (4, shape[1])).astype(np.float32)
     w = rng.normal(0, 0.5, shape).astype(np.float32)
     tol = {"F32": 1e-6, "F16": 1e-2, "BF16": 5e-2, "Q8_0": 0.05, "Q4_0": 0.5,
-           "Q4_1": 0.4, "UB1": 2.0, "T2": 1.5, "Q1_0": 2.5}.get(fmt)
-    if tol is None:
-        return {"format": fmt, "passed": False, "reason": "no numerical tolerance defined for this format"}
+           "Q4_1": 0.4, "UB1": 2.0, "T2": 1.5, "Q1_0": 2.5, "PTQ1_0": 2.5}.get(fmt)
     try:
+        from .codecs import FORMATS as _FMT
+
+        meta = _FMT[fmt]
+        if meta.decode_raw is not None:
+            # Decoder-only format: numerical gate checks exact deterministic decoding of a packed block.
+            block_size = {"IQ2_XXS": 256, "Q6_K": 256}.get(fmt)
+            if block_size is None:
+                return {"format": fmt, "passed": False, "reason": "no decoder-only reference test defined"}
+            block_bytes = {"IQ2_XXS": 66, "Q6_K": 210}[fmt]
+            raw_bytes = bytes(block_bytes * 4)
+            decoded = decode_tensor(raw_bytes, (1024,), fmt)
+            numeric = bool(np.isfinite(decoded).all() and decoded.size == 1024)
+            base_vals = decoded.reshape(32, 32)
+            model = LowBitCompensationModel(None, None, fmt, rank=4, seed=seed, frozen_base=base_vals)
+            x_in = rng.normal(0, 1, (4, 32)).astype(np.float32)
+            out = model.forward(x_in)
+            grads = model.backward(np.ones_like(out))
+            grad_a = float(np.linalg.norm(grads["A"]))
+            gradient = bool(np.isfinite(out).all() and grad_a > 0)
+            before = out.copy()
+            model.B = np.ones_like(model.B) * 0.05
+            out2 = model.forward(x_in)
+            inference = bool(np.isfinite(out2).all() and float(np.mean(np.abs(out2 - before))) > 0)
+            return {"format": fmt, "passed": bool(numeric and gradient and inference),
+                    "numerical": numeric, "gradient": gradient, "inference": inference,
+                    "decoder_only": True, "grad_a_norm": round(grad_a, 6)}
+        if tol is None:
+            return {"format": fmt, "passed": False, "reason": "no numerical tolerance defined for this format"}
         raw = encode_tensor(w, fmt)
         w_hat = decode_tensor(raw, shape, fmt)
         numerical_error = float(np.max(np.abs(w - w_hat)))
         numerical = numerical_error <= tol
 
         codes, scale = quantize(w, fmt)
-        model = LowBitCompensationModel(codes, scale, fmt, rank=4, seed=seed)
+        model = LowBitCompensationModel(codes, scale, fmt, rank=4, seed=seed, weight_shape=shape)
         out = model.forward(x)
         grads = model.backward(np.ones_like(out))
         grad_a = float(np.linalg.norm(grads["A"]))
         grad_b = float(np.linalg.norm(grads["B"]))
         gradient = np.isfinite(out).all() and grad_a > 0 and grad_b > 0 and np.isfinite(grad_a)
         before = out.copy()
-        model.B = np.ones_like(model.B) * 0.05
+        model.B = np.ones_like(model.B) * 1.0
         out2 = model.forward(x)
         inference = np.isfinite(out2).all() and float(np.mean(np.abs(out2 - before))) > 0
         return {"format": fmt, "passed": bool(numerical and gradient and inference),

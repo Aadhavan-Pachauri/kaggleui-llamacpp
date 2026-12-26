@@ -372,7 +372,53 @@ ARCH_MAP = {
     "qwen2": ("qwen2", "Qwen2ForCausalLM"),
     "qwen3": ("qwen3", "Qwen3ForCausalLM"),
     "qwen": ("qwen2", "Qwen2ForCausalLM"),
+    "qwen35": ("qwen3_5_text", "Qwen3_5ForCausalLM"),
 }
+
+
+def _qwen35_config(get, arch: str, vocab_size: int) -> dict:
+    """Hybrid full-attention + gated linear-attention (SSM) config derived from GGUF metadata."""
+    layers = int(get(f"{arch}.block_count", 0) or 0)
+    interval = int(get(f"{arch}.full_attention_interval", 4) or 4)
+    key_length = int(get(f"{arch}.attention.key_length", 0) or 0)
+    section = get(f"{arch}.rope.dimension_sections") or [11, 11, 10]
+    rope_dim = int(get(f"{arch}.rope.dimension_count", 64) or 64)
+    partial = round(rope_dim / key_length, 6) if key_length else 0.25
+    layer_types = ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(layers)]
+    return {
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "hidden_size": int(get(f"{arch}.embedding_length", 0) or 0),
+        "intermediate_size": int(get(f"{arch}.feed_forward_length", 0) or 0),
+        "num_hidden_layers": layers,
+        "num_attention_heads": int(get(f"{arch}.attention.head_count", 1) or 1),
+        "num_key_value_heads": int(get(f"{arch}.attention.head_count_kv", 1) or 1),
+        "head_dim": key_length or int(get(f"{arch}.attention.rope.dimension_count", 128) or 128),
+        "vocab_size": int(vocab_size),
+        "max_position_embeddings": int(get(f"{arch}.context_length", 32768) or 32768),
+        "rms_norm_eps": float(get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6) or 1e-6),
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "attn_output_gate": True,
+        "output_gate_type": "swish",
+        "partial_rotary_factor": partial,
+        "rope_parameters": {"mrope_interleaved": True, "mrope_section": list(section)[:3],
+                            "partial_rotary_factor": partial, "rope_theta": float(get(f"{arch}.attention.rope.freq_base", 10000000.0) or 10000000.0),
+                            "rope_type": "default"},
+        "full_attention_interval": interval,
+        "layer_types": layer_types,
+        "linear_conv_kernel_dim": int(get(f"{arch}.ssm.conv_kernel", 4) or 4),
+        "linear_key_head_dim": int(get(f"{arch}.ssm.state_size", 128) or 128),
+        "linear_value_head_dim": int(get(f"{arch}.ssm.state_size", 128) or 128),
+        "linear_num_key_heads": int(get(f"{arch}.ssm.group_count", 16) or 16),
+        "linear_num_value_heads": int(get(f"{arch}.ssm.time_step_rank", 48) or 48),
+        "mamba_ssm_dtype": "float32",
+        "tie_word_embeddings": False,
+        "use_cache": True,
+        "dtype": "bfloat16",
+        "torch_dtype": "bfloat16",
+    }
 
 
 def build_config_dict(meta: dict, arch: str, vocab_size: int) -> dict:
@@ -380,11 +426,16 @@ def build_config_dict(meta: dict, arch: str, vocab_size: int) -> dict:
     if arch not in ARCH_MAP:
         raise RuntimeError(f"Unsupported GGUF architecture {arch!r} for conversion; "
                            f"supported: {', '.join(ARCH_MAP)}")
-    model_type, architecture = ARCH_MAP[arch]
 
     def get(key, default=None):
-        value = meta.get(key, default)
-        return value
+        return meta.get(key, default)
+
+    if arch == "qwen35":
+        cfg = _qwen35_config(get, arch, vocab_size)
+        if not cfg["hidden_size"] or not cfg["num_hidden_layers"]:
+            raise RuntimeError(f"GGUF metadata for {arch!r} is missing embedding_length/block_count")
+        return cfg
+    model_type, architecture = ARCH_MAP[arch]
 
     cfg: dict = {
         "architectures": [architecture],

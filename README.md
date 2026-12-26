@@ -84,8 +84,12 @@ These new audio adapters are **experimental and have not been verified with real
   packed-residual optimization, and independent adapter / quantized-weight exporters.
   **Verified formats (numerical + gradient + inference gated in `tests/test_lowbit.py`):**
   F32, F16, BF16, Q8_0, Q4_0, Q4_1, UB1 (1-bit binary {-1,+1}), T2 (2-bit ternary {-1,0,+1}),
-  Q1_0 (GGUF Q1_0_g128: 128-weight blocks of sign bits + fp16 scale, 1.125 bpw — the format used by
-  Bonsai-27B-Q1_0.gguf, decoded straight from the packed 1-bit blocks for frozen-base training).
+  Q1_0 (GGUF Q1_0_g128, type 41: 128-weight blocks of sign bits + fp16 scale, 1.125 bpw),
+  PTQ1_0 (type 143: 128-weight ternary blocks packed base-3 + fp16 scale, 28 bytes/block),
+  and decoder-only frozen-base formats Q6_K (type 14) and IQ2_XXS (type 16) — exact block decode
+  cross-checked against upstream gguf-py on real Bonsai blocks; no encoder/export for those two.
+  GGML type ids follow the current enum (Q5_0=6, Q6_K=14, IQ2_XXS=16, TQ1_0=34, Q1_0=41,
+  PTQ1_0=143); hybrid `qwen35` configs and tensor roles map to `Qwen3_5ForCausalLM` during staging.
   Other GGML/quants and custom fork types are detected and **refused** with their format id and
   required runtime capability — no silent FP expansion, no re-quantization, and no claim of
   universal compatibility. `GET /_kui/api/lowbit/formats` reports the live verified/unverified

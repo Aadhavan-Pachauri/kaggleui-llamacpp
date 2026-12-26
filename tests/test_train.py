@@ -204,6 +204,35 @@ def test_native_cmd_and_text_prep_helpers():
     assert cfg["model_type"] == "qwen3" and cfg["num_hidden_layers"] == 36 and cfg["head_dim"] == 128
 
 
+def test_qwen35_hybrid_config_and_tensor_mapping():
+    from kaggleui.lowbit.import_hf import map_tensor_name
+    from kaggleui.train.worker import build_config_dict
+
+    meta = {
+        "qwen35.embedding_length": 5120, "qwen35.block_count": 64, "qwen35.feed_forward_length": 17408,
+        "qwen35.attention.head_count": 24, "qwen35.attention.head_count_kv": 4,
+        "qwen35.attention.key_length": 256, "qwen35.attention.value_length": 256,
+        "qwen35.attention.rope.dimension_count": 64, "qwen35.attention.rope.dimension_sections": [11, 11, 10, 0],
+        "qwen35.attention.rope.freq_base": 1e7, "qwen35.attention.layer_norm_rms_epsilon": 1e-6,
+        "qwen35.context_length": 262144, "qwen35.full_attention_interval": 4,
+        "qwen35.ssm.conv_kernel": 4, "qwen35.ssm.state_size": 128,
+        "qwen35.ssm.group_count": 16, "qwen35.ssm.time_step_rank": 48, "qwen35.ssm.inner_size": 6144,
+    }
+    cfg = build_config_dict(meta, "qwen35", 248320)
+    assert cfg["model_type"] == "qwen3_5_text" and cfg["architectures"] == ["Qwen3_5ForCausalLM"]
+    assert cfg["head_dim"] == 256 and cfg["num_hidden_layers"] == 64
+    assert cfg["layer_types"][3] == "full_attention" and cfg["layer_types"][0] == "linear_attention"
+    assert sum(t == "full_attention" for t in cfg["layer_types"]) == 16
+    assert cfg["linear_num_value_heads"] == 48 and cfg["linear_num_key_heads"] == 16
+    assert cfg["partial_rotary_factor"] == 0.25
+    assert map_tensor_name("blk.3.attn_qkv.weight") == "model.layers.3.linear_attn.in_proj_qkv.weight"
+    assert map_tensor_name("blk.3.attn_gate.weight") == "model.layers.3.linear_attn.in_proj_z.weight"
+    assert map_tensor_name("blk.3.post_attention_norm.weight") == "model.layers.3.post_attention_layernorm.weight"
+    assert map_tensor_name("blk.3.ssm_a") == "model.layers.3.linear_attn.A_log"
+    assert map_tensor_name("blk.3.ssm_dt.bias") == "model.layers.3.linear_attn.dt_bias"
+    assert map_tensor_name("output.weight") == "lm_head.weight"
+
+
 def test_server_args_lora_adapters(paths, hw, tmp_path):
     from kaggleui.engines.context import EngineContext
     from kaggleui.engines.llamacpp import server_args

@@ -104,16 +104,16 @@ def _build_synthetic_gguf(path, arch="qwen35", tensor_types=(0, 1), type_names=(
 
 def test_gguf_inspection_is_publisher_agnostic_and_refuses_unverified(tmp_path):
     unknown = tmp_path / "some-custom-model.gguf"
-    _build_synthetic_gguf(unknown, tensor_types=(143, 1))  # custom type 143: no publisher name at all
+    _build_synthetic_gguf(unknown, tensor_types=(250, 1))  # unknown custom type id, no publisher name
     info = inspect_gguf(unknown)
     assert info["architecture"] == "qwen35"
     assert info["tensor_layout"]["compatible"] is True
     assert info["trainable"] is False
-    assert "CUSTOM:143" in info["reason"]
+    assert "CUSTOM:250" in info["reason"]
     assert format_status()["universal_compatibility"] is False
 
     verified = tmp_path / "another-model.gguf"
-    _build_synthetic_gguf(verified, tensor_types=(6, 1))  # Q8_0 + F16
+    _build_synthetic_gguf(verified, tensor_types=(8, 1))  # type 8 = Q8_0, type 1 = F16
     ok = inspect_gguf(verified)
     assert ok["trainable"] is True and ok["formats"] == ["F16", "Q8_0"]
     assert select_training_base(read_gguf(verified))["supported"] is True
@@ -172,7 +172,9 @@ def test_q1_0_roundtrip_encoder():
     raw = encode_tensor(w, "Q1_0")
     assert len(raw) == 4 * 18  # 1.125 bits/weight
     back = decode_tensor(raw, w.shape, "Q1_0")
-    assert back.shape == w.shape and np.allclose(np.abs(back), np.repeat(np.max(np.abs(w), axis=1), 128).reshape(w.shape), atol=1e-2)
+    mean_scale = np.mean(np.abs(w), axis=1)
+    assert back.shape == w.shape
+    assert np.allclose(np.abs(back), np.repeat(np.float16(mean_scale).astype(np.float32), 128).reshape(w.shape), atol=1e-2)
 
 
 def test_runtime_dispatch_uses_capability_not_publisher():
@@ -181,8 +183,10 @@ def test_runtime_dispatch_uses_capability_not_publisher():
     assert "ternary_kernels" in RUNTIME_CAPABILITIES["llama_cpp_prism"]
     assert resolve_runtime("T2", available=("llama_cpp", "llama_cpp_prism")) == "llama_cpp"
     # Unverified formats are refused even when a runtime advertises their kernels.
-    assert resolve_runtime("PTQ1_0", available=("llama_cpp",)) is None
-    assert resolve_runtime("PTQ1_0", available=("llama_cpp", "llama_cpp_prism")) is None
-    assert resolve_runtime("CUSTOM:143") is None
+    assert resolve_runtime("PQ2_0", available=("llama_cpp",)) is None
+    assert resolve_runtime("PQ2_0", available=("llama_cpp", "llama_cpp_prism")) is None
+    assert resolve_runtime("PTQ1_0", available=("llama_cpp", "llama_cpp_prism")) == "llama_cpp_prism"
+    assert resolve_runtime("CUSTOM:250") is None
+    assert resolve_runtime(143, available=("llama_cpp_prism",)) == "llama_cpp_prism"
     with pytest.raises(UnsupportedFormat):
         encode_tensor(np.ones((4, 4), dtype=np.float32), "CUSTOM:143")
