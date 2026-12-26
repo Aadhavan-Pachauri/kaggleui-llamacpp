@@ -478,6 +478,14 @@ def create_app(state: AppState) -> FastAPI:
 
         return {"datasets": await search_datasets(q)}
 
+    @app.get("/_kui/api/train/dataset-info")
+    async def train_dataset_info(request: Request, id: str, split: str = "train"):
+        require_admin(request)
+        from ..train.estimate import fetch_dataset_info
+
+        info = await fetch_dataset_info(id, split)
+        return info or {"id": id, "splits": {}, "rows": None}
+
     @app.get("/_kui/api/train")
     async def list_train_jobs(request: Request):
         require_admin(request)
@@ -507,7 +515,12 @@ def create_app(state: AppState) -> FastAPI:
     @app.post("/_kui/api/train/estimate")
     async def train_estimate(request: Request, body: dict = Body(...)):
         require_admin(request)
-        from ..train.estimate import estimate_training, fetch_dataset_rows, fetch_model_params_b
+        from ..train.estimate import (
+            estimate_training,
+            fetch_dataset_info,
+            fetch_dataset_rows,
+            fetch_model_params_b,
+        )
 
         base = str(body.get("base_model") or "")
         params_b = body.get("params_b") or (await fetch_model_params_b(base) if base else None)
@@ -518,18 +531,30 @@ def create_app(state: AppState) -> FastAPI:
         rows_source = "given"
         if not rows and isinstance(body.get("datasets"), list) and body["datasets"]:
             total, complete = 0, True
+            dataset_rows = []
             for entry in body["datasets"]:
                 if not isinstance(entry, dict):
                     continue
+                split = str(entry.get("split") or "train")
                 r = entry.get("rows")
+                source = "given"
                 if not r and entry.get("id"):
-                    r = await fetch_dataset_rows(entry["id"], str(entry.get("split") or "train"))
+                    info = await fetch_dataset_info(str(entry["id"]), split)
+                    r = (info or {}).get("rows")
+                    source = "auto" if r else "unknown"
                 if not r:
                     complete = False
                     break
-                total += int(r) * max(1, int(entry.get("repeat") or 1))
+                r = int(r)
+                limit = int(entry.get("limit") or 0)
+                used = min(r, limit) if limit > 0 else r
+                repeat = max(1, int(entry.get("repeat") or 1))
+                dataset_rows.append({"id": entry.get("id"), "split": split, "rows": r, "limit": limit or None,
+                                     "repeat": repeat, "effective_rows": used * repeat, "source": source})
+                total += used * repeat
             if complete and total:
                 rows, rows_source = total, "multi-dataset"
+                body["_dataset_rows"] = dataset_rows
         if not rows and dataset_id:
             rows = await fetch_dataset_rows(dataset_id, str(body.get("split") or "train"))
             rows_source = "huggingface" if rows else "unknown"
@@ -549,7 +574,8 @@ def create_app(state: AppState) -> FastAPI:
         result.update({"rows_source": rows_source, "free_vram_gb": round(free_gb, 1),
                        "free_ram_gb": round(snap.ram_available / 1e9, 1),
                        "fits": bool(free_gb and result["est_vram_gb"] <= free_gb),
-                       "ram_fits": bool(result["est_ram_gb"] <= snap.ram_available / 1e9)})
+                       "ram_fits": bool(result["est_ram_gb"] <= snap.ram_available / 1e9),
+                       "datasets": body.get("_dataset_rows") or []})
         return result
 
     @app.post("/_kui/api/train/finetune")

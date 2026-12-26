@@ -72,6 +72,53 @@ def test_tensor_to_numpy_exact_quantized_values():
         tensor_to_numpy(FakeTensor("PTQ1_0", np.array([1], dtype=np.uint8), (1,)))
 
 
+def test_dataset_info_parsers_and_limit_estimate(client, state, monkeypatch):
+    from kaggleui.train import estimate as est
+
+    assert est._rows_from_carddata({"cardData": {"dataset_info": {"splits": {"train": {"num_examples": 123}}}}}, "train") == 123
+    assert est._rows_from_carddata({"cardData": {"dataset_info": [{"splits": {"train": {"num_examples": 5}}},
+                                                                    {"splits": {"train": {"num_examples": 7}}}]}}, "train") == 12
+    splits, rows = est._rows_from_datasets_server(
+        {"size": {"dataset": {"num_rows": 100}, "splits": [{"split": "train", "num_rows": 80},
+                                                           {"split": "test", "num_rows": 20}]}}, "train")
+    assert splits == {"train": 80, "test": 20} and rows == 80
+
+    async def fake_params(model_id):
+        return 7.0
+
+    async def fake_info(dataset_id, split="train"):
+        return {"id": dataset_id, "splits": {"train": 1000}, "rows": 1000}
+
+    monkeypatch.setattr(est, "fetch_model_params_b", fake_params)
+    monkeypatch.setattr(est, "fetch_dataset_info", fake_info)
+    r = client.post("/_kui/api/train/estimate", headers=_admin(state), json={
+        "base_model": "x/y", "method": "qlora", "epochs": 1, "seq_len": 1024, "batch_size": 1, "grad_accum": 1,
+        "datasets": [{"id": "a/b", "split": "train", "limit": 100, "repeat": 3},
+                     {"id": "c/d", "split": "train", "rows": 50, "repeat": 2}]})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["rows"] == 400 and data["rows_source"] == "multi-dataset"
+    assert data["datasets"][0]["effective_rows"] == 300 and data["datasets"][1]["effective_rows"] == 100
+
+
+def test_worker_message_fallback_without_chat_template():
+    from kaggleui.train.worker import _examples, _format_messages
+
+    class DS:
+        column_names = ["messages"]
+
+        def __iter__(self):
+            yield {"messages": [{"role": "user", "content": "hi"},
+                                {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}]}
+
+    class Tok:
+        chat_template = None
+
+    examples = _examples(DS(), Tok())
+    assert examples and "user: hi" in examples[0][0] and "assistant: hello" in examples[0][0]
+    assert _format_messages([{"role": "user", "content": "x"}]) == "user: x"
+
+
 def test_normalize_datasets_multi_and_legacy():
     from kaggleui.train.manager import normalize_datasets
 
@@ -82,12 +129,12 @@ def test_normalize_datasets_multi_and_legacy():
         {"bad": True},
     ]})
     assert multi == [
-        {"kind": "hf", "id": "a/b", "name": None, "split": "train", "repeat": 2},
-        {"kind": "file", "path": "/data/local.jsonl", "repeat": 3},
-        {"kind": "hf", "id": "c/d", "name": None, "split": "train", "repeat": 1},
+        {"kind": "hf", "id": "a/b", "name": None, "split": "train", "repeat": 2, "limit": 0},
+        {"kind": "file", "path": "/data/local.jsonl", "repeat": 3, "limit": 0},
+        {"kind": "hf", "id": "c/d", "name": None, "split": "train", "repeat": 1, "limit": 0},
     ]
     legacy = normalize_datasets({"dataset_id": "x/y"})
-    assert legacy == [{"kind": "hf", "id": "x/y", "name": None, "split": "train", "repeat": 1}]
+    assert legacy == [{"kind": "hf", "id": "x/y", "name": None, "split": "train", "repeat": 1, "limit": 0}]
     assert normalize_datasets({}) == []
 
 

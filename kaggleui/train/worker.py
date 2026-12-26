@@ -47,12 +47,30 @@ def _attn_implementation(sm: int | None, flash_available: bool) -> str:
     return "flash_attention_2" if (sm or 0) >= 80 and flash_available else "sdpa"
 
 
+def _format_messages(messages: list) -> str:
+    lines = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+        lines.append(f"{m.get('role', 'user')}: {content or ''}")
+    return "\n".join(lines)
+
+
 def _examples(ds, tokenizer) -> list[tuple[str, str | None]]:
     cols = set(ds.column_names)
     out: list[tuple[str, str | None]] = []
     for row in ds:
         if "messages" in cols and isinstance(row.get("messages"), list):
-            text = tokenizer.apply_chat_template(row["messages"], tokenize=False, add_generation_prompt=False)
+            try:
+                if getattr(tokenizer, "chat_template", None):
+                    text = tokenizer.apply_chat_template(row["messages"], tokenize=False, add_generation_prompt=False)
+                else:
+                    text = _format_messages(row["messages"])
+            except Exception:  # noqa: BLE001 - fall back to a plain role/content transcript
+                text = _format_messages(row["messages"])
             out.append((text, None))
         elif "prompt" in cols and ("completion" in cols or "response" in cols or "output" in cols):
             comp = row.get("completion") or row.get("response") or row.get("output") or ""
@@ -83,8 +101,7 @@ def run_finetune(spec: dict) -> dict:
     out_dir = Path(spec["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     emit({"event": "progress", "phase": "dataset", "message": f"Loading dataset(s) {spec.get('datasets') or spec.get('dataset')}"})
-    ds = _load_combined(spec)
-    emit({"event": "dataset", "rows": len(ds)})
+    parts = _load_datasets(spec)
     tokenizer = AutoTokenizer.from_pretrained(base, trust_remote_code=bool(spec.get("trust_remote_code")))
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -113,7 +130,18 @@ def run_finetune(spec: dict) -> dict:
             emit({"event": "progress", "phase": "loading",
                   "message": "Unsloth not installed; falling back to the Hugging Face Trainer"})
             model = None
-    examples = _examples(ds, tokenizer)
+        except Exception as exc:  # noqa: BLE001 - unsupported arch / kernel issue: use the plain trainer
+            emit({"event": "progress", "phase": "loading",
+                  "message": f"Unsloth unavailable for this model ({type(exc).__name__}: {str(exc)[:160]}); "
+                             "falling back to the Hugging Face Trainer"})
+            model = None
+    examples = []
+    for part in parts:
+        examples.extend(_examples(part, tokenizer))
+    if len(parts) > 1:
+        import random
+        random.Random(int(spec.get("seed") or 42)).shuffle(examples)
+    emit({"event": "dataset", "rows": len(examples)})
     if not examples:
         raise RuntimeError("Dataset produced no usable text examples (need text, prompt/completion, "
                            "instruction/output, or messages columns)")
@@ -126,7 +154,9 @@ def run_finetune(spec: dict) -> dict:
                 ids = p_ids
                 labels = list(ids)
             else:
-                c_ids = tokenizer(completion, add_special_tokens=False)["input_ids"] + [tokenizer.eos_token_id]
+                eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else (
+                    tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+                c_ids = tokenizer(completion, add_special_tokens=False)["input_ids"] + [eos_id]
                 ids = (p_ids + c_ids)[:seq_len]
                 labels = ([-100] * len(p_ids) + c_ids)[:seq_len]
             input_ids_all.append(ids)
@@ -147,7 +177,7 @@ def run_finetune(spec: dict) -> dict:
         stream: list[int] = []
         for ids in train_ds["input_ids"]:
             stream.extend(ids)
-            stream.append(tokenizer.eos_token_id)
+            stream.append(tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0)
         blocks = [stream[i:i + seq_len] for i in range(0, len(stream), seq_len) if stream[i:i + seq_len]]
         train_ds = HFDataset.from_dict({
             "input_ids": blocks, "labels": [list(b) for b in blocks],
@@ -162,6 +192,11 @@ def run_finetune(spec: dict) -> dict:
 
     bf16_ok = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     torch_dtype = torch.bfloat16 if bf16_ok else torch.float16
+    if method == "qlora" and not torch.cuda.is_available():
+        emit({"event": "progress", "phase": "loading",
+              "message": "QLoRA needs a CUDA GPU; falling back to plain LoRA on this machine"})
+        method = "lora"
+        spec["method"] = "lora"
     if model is None:
         import importlib.util
 
@@ -188,8 +223,6 @@ def run_finetune(spec: dict) -> dict:
             from peft import LoraConfig, get_peft_model
 
             model.config.use_cache = False
-            if spec.get("gradient_checkpointing"):
-                model.gradient_checkpointing_enable()
             model = get_peft_model(model, LoraConfig(
                 r=int(spec.get("rank") or 16), lora_alpha=int(spec.get("alpha") or 32),
                 lora_dropout=float(spec.get("dropout") or 0.05), target_modules="all-linear",
@@ -218,7 +251,7 @@ def run_finetune(spec: dict) -> dict:
         report_to=[], disable_tqdm=True,
         bf16=bf16_ok, fp16=torch.cuda.is_available() and not bf16_ok,
         seed=int(spec.get("seed") or 42),
-        gradient_checkpointing=bool(spec.get("gradient_checkpointing")) and method == "full",
+        gradient_checkpointing=bool(spec.get("gradient_checkpointing", method == "qlora")),
         optim=spec.get("optimizer") or "adamw_torch",
         group_by_length=bool(spec.get("group_by_length", True)), length_column_name="length",
         torch_compile=bool(spec.get("torch_compile")),
@@ -300,27 +333,50 @@ def _dataset_entries(spec: dict) -> list[dict]:
     return [e for e in raw if isinstance(e, dict)]
 
 
-def _load_combined(spec: dict):
-    """Load every configured dataset (HF or JSONL file), apply per-dataset repeat, concatenate + shuffle."""
-    from datasets import concatenate_datasets, load_dataset
+def _load_datasets(spec: dict) -> list:
+    """Load each configured dataset (HF or JSONL), apply max-rows limit and repeat weight.
+
+    Datasets are kept separate so different schemas (messages vs text vs prompt/completion)
+    never break a multi-dataset run; examples are merged and shuffled after extraction.
+    """
+    from datasets import load_dataset
 
     parts = []
     for entry in _dataset_entries(spec):
-        if entry.get("kind") == "file" or (entry.get("path") and not entry.get("id")):
-            ds = load_dataset("json", data_files=entry["path"], split="train")
-        else:
-            ds = load_dataset(entry["id"], entry.get("name") or None, split=entry.get("split") or "train")
+        try:
+            if entry.get("kind") == "file" or (entry.get("path") and not entry.get("id")):
+                ds = load_dataset("json", data_files=entry["path"], split="train")
+            else:
+                try:
+                    ds = load_dataset(entry["id"], entry.get("name") or None, split=entry.get("split") or "train")
+                except Exception:  # noqa: BLE001 - retry with explicit default config
+                    try:
+                        ds = load_dataset(entry["id"], "default", split=entry.get("split") or "train")
+                    except Exception:
+                        import json as _json
+                        import urllib.request as _url
+                        url = f"https://datasets-server.huggingface.co/splits?dataset={entry['id']}"
+                        with _url.urlopen(_url.Request(url, headers={"User-Agent": "kaggleui"}), timeout=20) as resp:
+                            cfg = (_json.load(resp).get("splits") or [{}])[0].get("config") or "default"
+                        ds = load_dataset(entry["id"], cfg, split=entry.get("split") or "train")
+        except Exception as exc:
+            raise RuntimeError(f"Couldn't load dataset {entry.get('id') or entry.get('path')}: {exc}") from exc
+        limit = int(entry.get("limit") or 0)
+        if 0 < limit < len(ds):
+            ds = ds.select(range(limit))
+            emit({"event": "progress", "phase": "dataset",
+                  "message": f"Using first {limit:,} rows of {entry.get('id') or entry.get('path')}"})
         parts.extend([ds] * max(1, int(entry.get("repeat") or 1)))
     if not parts:
         raise RuntimeError("no datasets configured")
-    combined = concatenate_datasets(parts) if len(parts) > 1 else parts[0]
-    return combined.shuffle(seed=int(spec.get("seed") or 42))
+    return parts
 
 
 def run_prep_text(spec: dict) -> dict:
     """Load a HF dataset / JSONL file and write one plain-text training file for llama-finetune."""
-    ds = _load_combined(spec)
-    texts = [t for t in (row_to_text(row) for row in ds) if t.strip()]
+    texts = []
+    for ds in _load_datasets(spec):
+        texts.extend(t for t in (row_to_text(row) for row in ds) if t.strip())
     if not texts:
         raise RuntimeError("Dataset produced no usable text (need text, prompt/completion, "
                            "instruction/output, or messages columns)")

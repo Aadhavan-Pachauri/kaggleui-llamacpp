@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, Check, Database, GraduationCap, Loader, Play, RefreshCw, Rocket, Scissors, Square, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button, Field, Input, Select, Toggle } from "../components/ui";
 import { api } from "../lib/api";
@@ -79,6 +79,7 @@ function JobCard({ job }: { job: TrainJob }) {
       )}
       {job.message && <p className="mt-2 text-[12.5px] text-fg-2">{job.message}</p>}
       {job.output_gguf && <p className="mt-2 break-all font-mono text-[11.5px] text-fg-3">{job.output_gguf}</p>}
+      {!job.output_gguf && job.output && <p className="mt-2 break-all font-mono text-[11.5px] text-fg-3">output: {job.output}</p>}
       <div className="mt-3 flex flex-wrap gap-2">
         {running && <Button size="sm" variant="outline" onClick={() => stop.mutate()} disabled={stop.isPending}><Square className="size-3.5" /> Stop</Button>}
         {job.output_gguf && (
@@ -169,12 +170,13 @@ export default function Train() {
     }
   };
 
-  // Step 2: datasets (multi-select, each with its own split + repeat count)
-  interface DsPick { id?: string; path?: string; splits?: Record<string, number>; split: string; repeat: number }
+  // Step 2: datasets (multi-select, each with its own split + max rows + repeat weight)
+  interface DsPick { id?: string; path?: string; splits?: Record<string, number>; rows?: number | null; split: string; repeat: number; limit: number; loading?: boolean }
   const [dsQuery, setDsQuery] = useState("");
   const [selectedDs, setSelectedDs] = useState<DsPick[]>([]);
   const [manualId, setManualId] = useState("");
   const [manualPath, setManualPath] = useState("");
+  const requestedInfo = useRef(new Set<string>());
   const debouncedDs = useDebounced(dsQuery, 400);
   const dsResults = useQuery({
     queryKey: ["ds-search", debouncedDs],
@@ -182,17 +184,45 @@ export default function Train() {
     enabled: step === 1 && debouncedDs.trim().length >= 2,
   });
   const datasetReady = selectedDs.length > 0;
+  const rowsOf = (d: DsPick) => d.rows ?? d.splits?.[d.split] ?? undefined;
+  const effectiveRows = (d: DsPick) => {
+    const r = rowsOf(d);
+    return r ? (d.limit > 0 ? Math.min(r, d.limit) : r) * Math.max(1, d.repeat) : undefined;
+  };
   const toggleDs = (d: { id: string; splits?: Record<string, number> }) =>
-    setSelectedDs((prev) => prev.some((x) => x.id === d.id)
-      ? prev.filter((x) => x.id !== d.id)
-      : [...prev, { id: d.id, splits: d.splits, split: d.splits?.train ? "train" : (Object.keys(d.splits ?? {})[0] ?? "train"), repeat: 1 }]);
+    setSelectedDs((prev) => {
+      if (prev.some((x) => x.id === d.id)) return prev.filter((x) => x.id !== d.id);
+      const firstSplit = d.splits?.train ? "train" : (Object.keys(d.splits ?? {})[0] ?? "train");
+      return [...prev, { id: d.id, splits: d.splits, rows: d.splits?.[firstSplit], split: firstSplit, repeat: 1, limit: 5000 }];
+    });
   const updateDs = (idx: number, patch: Partial<DsPick>) =>
     setSelectedDs((prev) => prev.map((d, i) => (i === idx ? { ...d, ...patch } : d)));
   const addManualDs = () => {
-    if (manualId.trim()) setSelectedDs((prev) => [...prev, { id: manualId.trim(), split: "train", repeat: 1 }]);
-    else if (manualPath.trim()) setSelectedDs((prev) => [...prev, { path: manualPath.trim(), split: "train", repeat: 1 }]);
+    if (manualId.trim()) setSelectedDs((prev) => [...prev, { id: manualId.trim(), split: "train", repeat: 1, limit: 5000 }]);
+    else if (manualPath.trim()) setSelectedDs((prev) => [...prev, { path: manualPath.trim(), split: "train", repeat: 1, limit: 5000 }]);
     setManualId(""); setManualPath("");
   };
+
+  // Auto-fetch split names + row counts for every selected HF dataset (datasets-server etc.).
+  useEffect(() => {
+    for (const d of selectedDs) {
+      if (!d.id || d.rows || d.loading) continue;
+      const key = `${d.id}:${d.split}`;
+      if (requestedInfo.current.has(key)) continue;
+      requestedInfo.current.add(key);
+      const idx = selectedDs.findIndex((x) => x.id === d.id);
+      if (idx >= 0) setSelectedDs((prev) => prev.map((x, i) => (i === idx ? { ...x, loading: true } : x)));
+      void api.datasetInfo(d.id, d.split).then((info) => {
+        setSelectedDs((prev) => prev.map((x) => {
+          if (x.id !== d.id) return x;
+          const splits = Object.keys(info.splits ?? {}).length ? info.splits : x.splits;
+          return { ...x, splits, rows: info.rows ?? x.rows, loading: false };
+        }));
+      }).catch(() => {
+        setSelectedDs((prev) => prev.map((x) => (x.id === d.id ? { ...x, loading: false } : x)));
+      });
+    }
+  }, [selectedDs]);
 
   // Step 3: settings
   const [method, setMethod] = useState<"full" | "lora" | "qlora">("qlora");
@@ -211,23 +241,24 @@ export default function Train() {
   const [ftError, setFtError] = useState("");
 
   const datasetsBody = () => selectedDs.map((d) => d.path
-    ? { path: d.path, repeat: d.repeat }
-    : { id: d.id ?? "", split: d.split, repeat: d.repeat });
+    ? { path: d.path, repeat: d.repeat, limit: d.limit || undefined }
+    : { id: d.id ?? "", split: d.split, repeat: d.repeat, limit: d.limit || undefined });
 
-  // Live estimate: recomputes (debounced) as the wizard settings change; shown in the sticky left panel.
+  // Live estimate: recomputes (debounced) as any wizard setting changes; shown in the sticky left panel.
   const estInput = {
     base_model: picked?.base, backend,
-    datasets: selectedDs.map((d) => ({ id: d.id, split: d.split, rows: d.splits?.[d.split], repeat: d.repeat })),
+    datasets: selectedDs.map((d) => ({ id: d.id, split: d.split, rows: rowsOf(d), limit: d.limit || undefined, repeat: d.repeat })),
     rows: num(rowsOverride), method, epochs: num(epochs) ?? 1,
     seq_len: num(seqLen) ?? 2048, batch_size: num(batchSize) ?? 1, grad_accum: num(gradAccum) ?? 1,
   };
   const estKey = JSON.stringify(estInput);
-  const debouncedEstKey = useDebounced(estKey, 500);
+  const debouncedEstKey = useDebounced(estKey, 350);
   const liveEstimate = useQuery({
     queryKey: ["train-estimate-live", debouncedEstKey],
     queryFn: () => api.trainEstimate(JSON.parse(debouncedEstKey) as Record<string, unknown>),
     enabled: !!picked && datasetReady,
-    staleTime: 30_000,
+    staleTime: 0,
+    placeholderData: (prev) => prev,
   });
   const estimate = liveEstimate.data ?? null;
 
@@ -306,6 +337,7 @@ export default function Train() {
               <p className="mt-2 text-[12.5px] text-tight">{errText(liveEstimate.error)}</p>
             ) : estimate ? (
               <div className={cx("mt-2 space-y-2.5 text-[12.5px]", liveEstimate.isFetching && "opacity-60")}>
+                {liveEstimate.isFetching && liveEstimate.data && <div className="text-[11px] text-fg-3">updating estimate…</div>}
                 <div>
                   <div className="font-mono text-[22px] leading-tight">{duration(estimate.est_seconds)}</div>
                   <div className="text-fg-3">estimated training time · {estimate.method} · {estimate.epochs} epoch(s)</div>
@@ -449,46 +481,69 @@ export default function Train() {
 
       {step === 1 && (
         <section className="rounded-xl border border-line bg-bg-2 p-4">
-          <h2 className="readout mb-3 flex items-center gap-2"><Database className="size-4" /> 2 · Choose datasets (one or many)</h2>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <h2 className="readout flex items-center gap-2"><Database className="size-4" /> 2 · Choose datasets (one or many)</h2>
+            {selectedDs.length > 0 && <span className="ml-auto rounded-full bg-signal-soft px-2.5 py-0.5 text-[12px] font-medium text-signal">{selectedDs.length} selected</span>}
+          </div>
           {selectedDs.length > 0 && (
-            <div className="mb-3 space-y-1.5">
+            <div className="mb-4 space-y-2">
               {selectedDs.map((d, i) => (
-                <div key={`${d.id ?? d.path}-${i}`} className="flex flex-wrap items-center gap-2 rounded-lg border border-signal/40 bg-signal-soft px-3 py-2 text-[12.5px]">
-                  <span className="min-w-0 flex-1 truncate font-mono">{d.path ?? d.id}</span>
-                  {d.splits ? (
-                    <Select value={d.split} onChange={(e) => updateDs(i, { split: e.target.value })}>
-                      {Object.keys(d.splits).map((s) => (
-                        <option key={s} value={s}>{s}{d.splits?.[s] ? ` (${d.splits[s].toLocaleString()} rows)` : ""}</option>
-                      ))}
-                    </Select>
-                  ) : (
-                    <span className="font-mono text-fg-3">{d.split}</span>
-                  )}
-                  <label className="flex items-center gap-1 text-fg-3">
-                    repeat ×
-                    <Input type="number" min={1} className="h-8 w-16 font-mono" value={d.repeat}
-                      onChange={(e) => updateDs(i, { repeat: Math.max(1, Number(e.target.value) || 1) })} />
-                  </label>
-                  <button type="button" aria-label={`Remove ${d.id ?? d.path}`}
-                    onClick={() => setSelectedDs((prev) => prev.filter((_, j) => j !== i))}>
-                    <X className="size-4 text-fg-2" />
-                  </button>
+                <div key={`${d.id ?? d.path}-${i}`} className="rounded-lg border border-signal/40 bg-signal-soft px-3 py-2.5 text-[12.5px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate font-mono font-medium">{d.path ?? d.id}</span>
+                    {d.loading ? <span className="flex items-center gap-1 text-fg-3"><Loader className="size-3 animate-spin" /> finding rows…</span>
+                      : rowsOf(d) ? <span className="font-mono text-fg-2">{rowsOf(d)!.toLocaleString()} rows in {d.split}</span>
+                      : <span className="text-fg-3">row count unknown — set max rows or type rows override</span>}
+                    <button type="button" aria-label={`Remove ${d.id ?? d.path}`}
+                      onClick={() => setSelectedDs((prev) => prev.filter((_, j) => j !== i))}>
+                      <X className="size-4 text-fg-2" />
+                    </button>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-3">
+                    {d.splits && Object.keys(d.splits).length > 0 && (
+                      <label className="flex items-center gap-1.5 text-fg-2">Split
+                        <Select className="h-8" value={d.split} onChange={(e) => {
+                          const split = e.target.value;
+                          updateDs(i, { split, rows: d.splits?.[split] ?? d.rows });
+                        }}>
+                          {Object.keys(d.splits).map((s) => (
+                            <option key={s} value={s}>{s}{d.splits?.[s] ? ` (${d.splits[s].toLocaleString()})` : ""}</option>
+                          ))}
+                        </Select>
+                      </label>
+                    )}
+                    <label className="flex items-center gap-1.5 text-fg-2">Max rows
+                      <Input type="number" min={0} className="h-8 w-24 font-mono" value={d.limit || ""} placeholder="all rows"
+                        onChange={(e) => updateDs(i, { limit: Math.max(0, Number(e.target.value) || 0) })} />
+                    </label>
+                    <label className="flex items-center gap-1.5 text-fg-2">Train weight (repeat)
+                      <Input type="number" min={1} max={1000} className="h-8 w-20 font-mono" value={d.repeat}
+                        onChange={(e) => updateDs(i, { repeat: Math.max(1, Number(e.target.value) || 1) })} />
+                    </label>
+                    {effectiveRows(d) ? <span className="ml-auto font-mono text-[11.5px] text-fg-3">→ {effectiveRows(d)!.toLocaleString()} examples used</span> : null}
+                  </div>
                 </div>
               ))}
-              <p className="text-[12px] text-fg-3">All selected datasets are concatenated (each repeated as set) and shuffled before training.</p>
+              <p className="text-[12px] text-fg-3">
+                Each dataset is capped to its max rows, repeated by its train weight, then all are concatenated and shuffled.
+              </p>
             </div>
           )}
           <div className="space-y-3">
-            <Input value={dsQuery} onChange={(e) => setDsQuery(e.target.value)} placeholder="Search datasets on Hugging Face… (e.g. alpaca, dolly, open-instruct) — click to add" />
+            <Input value={dsQuery} onChange={(e) => setDsQuery(e.target.value)} placeholder="Search datasets on Hugging Face… (e.g. alpaca, dolly, open-instruct) — click results to add/remove" />
             {dsResults.isFetching && !dsResults.data && <p className="flex items-center gap-2 text-[13px] text-fg-3"><Loader className="size-4 animate-spin" /> Searching…</p>}
-            <div className="max-h-[320px] space-y-1.5 overflow-y-auto pr-1 scroll-thin">
-              {(dsResults.data?.datasets ?? []).map((d) => modelRow(
-                d.id, d.id,
-                [d.splits?.train ? `${d.splits.train.toLocaleString()} train rows` : null,
-                 `${d.downloads.toLocaleString()} downloads`, ...(d.tags ?? [])].filter(Boolean).join(" · "),
-                null,
-                () => toggleDs(d),
-                selectedDs.some((x) => x.id === d.id)))}
+            <div className="max-h-[340px] space-y-1.5 overflow-y-auto pr-1 scroll-thin">
+              {(dsResults.data?.datasets ?? []).map((d) => {
+                const first = d.splits?.train ? "train" : Object.keys(d.splits ?? {})[0];
+                const rows = first ? d.splits?.[first] : null;
+                const active = selectedDs.some((x) => x.id === d.id);
+                return modelRow(
+                  d.id, d.id,
+                  [rows ? `${rows.toLocaleString()} ${first} rows` : "row count on select",
+                   `${d.downloads.toLocaleString()} downloads`, ...(d.tags ?? [])].filter(Boolean).join(" · "),
+                  active ? "Selected ✓" : "Click to add",
+                  () => toggleDs(d), active);
+              })}
               {debouncedDs.trim().length >= 2 && dsResults.data?.datasets.length === 0 && !dsResults.isFetching && (
                 <p className="text-[13px] text-fg-3">No datasets found for “{debouncedDs}”.</p>
               )}
@@ -505,7 +560,7 @@ export default function Train() {
                 </Button>
               </div>
             </div>
-            <p className="text-[12px] text-fg-3">Works with text, prompt/completion, instruction/output, or chat messages columns. The worker downloads the datasets automatically.</p>
+            <p className="text-[12px] text-fg-3">Works with text, prompt/completion, instruction/output, or chat messages columns. Row counts are detected automatically from the Hugging Face datasets server; the worker downloads the datasets when training starts.</p>
           </div>
         </section>
       )}
@@ -578,7 +633,7 @@ export default function Train() {
                 </dd>
               </>
             )}
-            <dt className="text-fg-3">Datasets</dt><dd className="break-all font-mono text-[12.5px]">{selectedDs.map((d) => `${d.path ?? `${d.id} · ${d.split}`}${d.repeat > 1 ? ` ×${d.repeat}` : ""}`).join(" + ") || "—"}</dd>
+            <dt className="text-fg-3">Datasets</dt><dd className="break-all font-mono text-[12.5px]">{selectedDs.map((d) => `${d.id ?? d.path} · ${d.split}${d.limit ? ` · max ${d.limit}` : ""}${d.repeat > 1 ? ` ×${d.repeat}` : ""}`).join(" + ") || "—"}</dd>
             <dt className="text-fg-3">Method</dt><dd>{method} · {backend} backend</dd>
             <dt className="text-fg-3">Run</dt><dd>{epochs} epoch(s) · lr {lr || "auto"} · seq {seqLen} · batch {batchSize}×{gradAccum}{packing ? " · packed" : ""}</dd>
             <dt className="text-fg-3">Output</dt><dd>{outputFormat}{outputFormat === "gguf" ? ` (${quant})` : ""}</dd>

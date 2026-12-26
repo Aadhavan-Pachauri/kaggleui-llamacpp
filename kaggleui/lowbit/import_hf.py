@@ -80,12 +80,13 @@ def decode_gguf_to_hf(gguf_path: str | Path, out_dir: str | Path,
     config = build_config_dict(meta, arch, len(tokens))
 
     out.mkdir(parents=True, exist_ok=True)
-    state: dict[str, np.ndarray] = {}
+    state: dict = {}
     shard = 0
     shard_size = 0
+    shard_names: list[str] = []
     weight_map: dict[str, str] = {}
     total_size = 0
-    max_shard = 4 * 1024 ** 3
+    max_shard = 2 * 1024 ** 3  # 2 GB BF16 shards keep disk + RAM bounded
     skipped: set[str] = set()
 
     def flush() -> None:
@@ -93,16 +94,15 @@ def decode_gguf_to_hf(gguf_path: str | Path, out_dir: str | Path,
         if not state:
             return
         shard += 1
-        fname = "model.safetensors" if shard == 1 else f"model-{shard:05d}.safetensors"
+        fname = f"shard-{shard:05d}.safetensors"
         try:
-            import torch
             from safetensors.torch import save_file
 
-            save_file({k: torch.from_numpy(v) for k, v in state.items()}, str(out / fname),
-                      metadata={"format": "pt"})
+            save_file(state, str(out / fname), metadata={"format": "pt"})
         except ImportError:
-            np.savez(out / (fname + ".npz"), **state)
+            np.savez(out / (fname + ".npz"), **{k: v.numpy() for k, v in state.items()})
             fname += ".npz"
+        shard_names.append(fname)
         for k in state:
             weight_map[k] = fname
         state, shard_size = {}, 0
@@ -124,14 +124,31 @@ def decode_gguf_to_hf(gguf_path: str | Path, out_dir: str | Path,
             elif arr.ndim == 2:
                 # GGUF stores linear/embedding matrices as (in, out); HF expects (out, in).
                 arr = np.ascontiguousarray(arr.T)
-            nbytes = arr.size * 2  # bfloat16 staging
+            try:
+                import torch
+                tensor_out = torch.from_numpy(arr).to(torch.bfloat16)
+                nbytes = tensor_out.numel() * 2
+            except ImportError:
+                tensor_out = arr.astype(np.float16)
+                nbytes = tensor_out.size * 2
             if state and shard_size + nbytes > max_shard:
                 flush()
-            state[hf_name] = arr.astype(np.float32)
+            state[hf_name] = tensor_out
             shard_size += nbytes
             total_size += nbytes
+            del arr, tensor_out
     flush()
-    if shard > 1:
+    single = shard == 1
+    if single:
+        (out / shard_names[0]).rename(out / "model.safetensors")
+        weight_map = {k: "model.safetensors" for k in weight_map}
+    else:
+        for i, name in enumerate(shard_names, 1):
+            new = f"model-{i:05d}-of-{shard:05d}.safetensors"
+            (out / name).rename(out / new)
+            for k, v in list(weight_map.items()):
+                if v == name:
+                    weight_map[k] = new
         (out / "model.safetensors.index.json").write_text(json.dumps(
             {"metadata": {"total_size": total_size}, "weight_map": weight_map}, indent=2))
     (out / "config.json").write_text(json.dumps(config, indent=2))
@@ -146,11 +163,15 @@ def decode_gguf_to_hf(gguf_path: str | Path, out_dir: str | Path,
     tok = Tokenizer(models.BPE(vocab=vocab, merges=[tuple(m.split(" ", 1)) for m in merges if " " in m]))
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tok.decoder = decoders.ByteLevel()
-    PreTrainedTokenizerFast(tokenizer_object=tok,
-                            eos_token=tokens[int(eos)] if eos is not None and int(eos) < len(tokens) else None,
-                            bos_token=tokens[int(bos)] if bos is not None and int(bos) < len(tokens) else None,
-                            pad_token=tokens[int(eos)] if eos is not None and int(eos) < len(tokens) else None
-                            ).save_pretrained(str(out))
+    hf_tok = PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        eos_token=tokens[int(eos)] if eos is not None and int(eos) < len(tokens) else None,
+        bos_token=tokens[int(bos)] if bos is not None and int(bos) < len(tokens) else None,
+        pad_token=tokens[int(eos)] if eos is not None and int(eos) < len(tokens) else None)
+    chat_template = header.metadata.get("tokenizer.chat_template")
+    if isinstance(chat_template, str) and chat_template.strip():
+        hf_tok.chat_template = chat_template
+    hf_tok.save_pretrained(str(out))
     on_line(f"Decoded {len(weight_map)} verified low-bit tensors (formats: "
             f"{', '.join(decision['formats'])}) into training staging; skipped {len(skipped)} non-linear tensors")
     emit({"event": "done", "output_dir": str(out), "arch": arch, "tensors": len(weight_map)})

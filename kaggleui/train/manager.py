@@ -83,20 +83,22 @@ def normalize_datasets(body: dict) -> list[dict]:
             path = str(entry.get("path") or "").strip()
             did = str(entry.get("id") or entry.get("dataset_id") or "").strip()
             repeat = max(1, int(entry.get("repeat") or 1))
+            limit = max(0, int(entry.get("limit") or 0))
             if path and not did:
-                out.append({"kind": "file", "path": path, "repeat": repeat})
+                out.append({"kind": "file", "path": path, "repeat": repeat, "limit": limit})
             elif did:
                 out.append({"kind": "hf", "id": did, "name": entry.get("name"),
-                            "split": entry.get("split") or "train", "repeat": repeat})
+                            "split": entry.get("split") or "train", "repeat": repeat, "limit": limit})
         return out
     dataset = body.get("dataset") if isinstance(body.get("dataset"), dict) else {}
     ds_id = str(dataset.get("id") or body.get("dataset_id") or "").strip()
     ds_path = str(dataset.get("path") or body.get("dataset_path") or "").strip()
     if ds_path and not ds_id:
-        return [{"kind": "file", "path": ds_path, "repeat": 1}]
+        return [{"kind": "file", "path": ds_path, "repeat": 1, "limit": 0}]
     if ds_id:
         return [{"kind": "hf", "id": ds_id, "name": dataset.get("name"),
-                 "split": dataset.get("split") or body.get("split") or "train", "repeat": 1}]
+                 "split": dataset.get("split") or body.get("split") or "train", "repeat": 1,
+                 "limit": max(0, int(dataset.get("limit") or 0))}]
     return []
 
 

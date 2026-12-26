@@ -96,33 +96,111 @@ def _rows_from_parquet(payload, split: str) -> int | None:
     return total if found else None
 
 
+def _iter_card_infos(payload: dict) -> list[dict]:
+    """cardData.dataset_info may be a dict (single config) or a list of configs."""
+    info = ((payload or {}).get("cardData") or {}).get("dataset_info")
+    if isinstance(info, dict):
+        return [info]
+    if isinstance(info, list):
+        return [item for item in info if isinstance(item, dict)]
+    return []
+
+
 def _rows_from_carddata(payload: dict, split: str) -> int | None:
-    """Row count from a dataset's cardData.dataset_info splits (the /parquet shape has none)."""
+    """Row count from a dataset's cardData.dataset_info splits."""
     total = 0
     found = False
-    for cfg in ((payload or {}).get("cardData") or {}).get("dataset_info") or []:
-        info = (cfg.get("splits") or {}).get(split)
-        if isinstance(info, dict) and isinstance(info.get("num_examples"), int):
-            total += info["num_examples"]
-            found = True
+    for cfg in _iter_card_infos(payload):
+        splits = cfg.get("splits")
+        if isinstance(splits, list):
+            for item in splits:
+                if isinstance(item, dict) and item.get("name") == split and isinstance(item.get("num_examples"), int):
+                    total += item["num_examples"]
+                    found = True
+        elif isinstance(splits, dict):
+            info = splits.get(split)
+            if isinstance(info, dict) and isinstance(info.get("num_examples"), int):
+                total += info["num_examples"]
+                found = True
     return total if found else None
 
 
-async def fetch_dataset_rows(dataset_id: str, split: str = "train") -> int | None:
-    """Best-effort row count: datasets-server parquet metadata, then cardData dataset_info."""
-    try:
-        async with httpx.AsyncClient(timeout=20) as c:
+def _rows_from_datasets_server(payload: dict, split: str | None = None) -> tuple[dict[str, int], int | None]:
+    """Parse datasets-server /size payload -> ({split: rows}, total_or_None)."""
+    size = (payload or {}).get("size") if isinstance(payload, dict) else None
+    splits: dict[str, int] = {}
+    if isinstance(size, dict):
+        for item in size.get("splits") or []:
+            if isinstance(item, dict) and isinstance(item.get("num_rows"), int):
+                splits[str(item.get("split") or "train")] = splits.get(str(item.get("split") or "train"), 0) + item["num_rows"]
+        if not splits:
+            for item in size.get("configs") or []:
+                if isinstance(item, dict) and isinstance(item.get("num_rows"), int):
+                    splits[str(item.get("split") or "train")] = splits.get("train", 0) + item["num_rows"]
+        total = (size.get("dataset") or {}).get("num_rows") if isinstance(size.get("dataset"), dict) else None
+    else:
+        total = None
+    if split and split in splits:
+        return splits, splits[split]
+    return splits, (splits.get("train") if splits else total)
+
+
+async def fetch_dataset_info(dataset_id: str, split: str = "train") -> dict | None:
+    """Auto-detect split names and row counts from datasets-server, then cardData/parquet."""
+    splits: dict[str, int] = {}
+    async with httpx.AsyncClient(timeout=15) as c:
+        try:
+            r = await c.get("https://datasets-server.huggingface.co/size", params={"dataset": dataset_id})
+            if r.status_code == 200:
+                found, _ = _rows_from_datasets_server(r.json(), split)
+                splits.update(found)
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+            pass
+        if not splits:
+            try:
+                r = await c.get("https://datasets-server.huggingface.co/splits", params={"dataset": dataset_id})
+                if r.status_code == 200:
+                    for item in (r.json() or {}).get("splits") or []:
+                        if isinstance(item, dict) and item.get("split"):
+                            splits.setdefault(str(item["split"]), 0)
+            except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+                pass
+        try:
             r = await c.get(f"https://huggingface.co/api/datasets/{dataset_id}/parquet")
             if r.status_code == 200:
-                rows = _rows_from_parquet(r.json(), split)
-                if rows is not None:
-                    return rows
-            r = await c.get(f"https://huggingface.co/api/datasets/{dataset_id}", params={"full": "true"})
-            if r.status_code == 200:
-                return _rows_from_carddata(r.json(), split)
-    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+                for sp_name in list(splits) + ([split] if split not in splits else []):
+                    n = _rows_from_parquet(r.json(), sp_name)
+                    if n:
+                        splits[sp_name] = max(splits.get(sp_name, 0), n)
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+            pass
+        if not any(splits.values()):
+            try:
+                r = await c.get(f"https://huggingface.co/api/datasets/{dataset_id}", params={"full": "true"})
+                if r.status_code == 200:
+                    payload = r.json()
+                    for info in _iter_card_infos(payload):
+                        sp = info.get("splits")
+                        if isinstance(sp, dict):
+                            for name, val in sp.items():
+                                if isinstance(val, dict) and isinstance(val.get("num_examples"), int):
+                                    splits.setdefault(str(name), int(val["num_examples"]))
+                        else:
+                            for item in sp or []:
+                                if isinstance(item, dict) and item.get("name") and isinstance(item.get("num_examples"), int):
+                                    splits.setdefault(str(item["name"]), int(item["num_examples"]))
+            except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+                pass
+    if not splits:
         return None
-    return None
+    rows = splits.get(split) or next((v for v in splits.values() if v), None)
+    return {"id": dataset_id, "splits": {k: v for k, v in splits.items() if v}, "rows": rows}
+
+
+async def fetch_dataset_rows(dataset_id: str, split: str = "train") -> int | None:
+    """Auto-detected row count for a dataset split (datasets-server size, cardData, parquet)."""
+    info = await fetch_dataset_info(dataset_id, split)
+    return info.get("rows") if info else None
 
 
 async def fetch_model_params_b(model_id: str) -> float | None:
@@ -141,7 +219,9 @@ async def fetch_model_params_b(model_id: str) -> float | None:
 
 
 async def search_datasets(query: str, limit: int = 20) -> list[dict]:
-    """Search public Hugging Face datasets (id, downloads, likes, tags, split sizes)."""
+    """Search public Hugging Face datasets with split sizes where available."""
+    import asyncio
+
     try:
         async with httpx.AsyncClient(timeout=20) as c:
             r = await c.get("https://huggingface.co/api/datasets",
@@ -149,18 +229,40 @@ async def search_datasets(query: str, limit: int = 20) -> list[dict]:
                                     "direction": -1, "full": "true"})
             if r.status_code != 200:
                 return []
-            out = []
-            for d in r.json():
-                if not d.get("id"):
-                    continue
-                splits: dict[str, int] = {}
-                for cfg in (d.get("cardData") or {}).get("dataset_info") or []:
-                    for name, info in (cfg.get("splits") or {}).items():
-                        if isinstance(info, dict) and isinstance(info.get("num_examples"), int):
-                            splits[name] = splits.get(name, 0) + info["num_examples"]
-                out.append({"id": d.get("id"), "downloads": d.get("downloads") or 0,
-                            "likes": d.get("likes") or 0, "tags": (d.get("tags") or [])[:6],
-                            "splits": splits})
-            return out
-    except (httpx.HTTPError, ValueError):
+            raw = r.json()
+    except (httpx.HTTPError, ValueError, TypeError):
         return []
+    out: list[dict] = []
+    for d in raw if isinstance(raw, list) else []:
+        if not isinstance(d, dict) or not d.get("id"):
+            continue
+        splits: dict[str, int] = {}
+        for cfg in _iter_card_infos(d):
+            sp = cfg.get("splits")
+            if isinstance(sp, dict):
+                for name, info in sp.items():
+                    if isinstance(info, dict) and isinstance(info.get("num_examples"), int):
+                        splits[str(name)] = splits.get(str(name), 0) + info["num_examples"]
+            elif isinstance(sp, list):
+                for item in sp:
+                    if isinstance(item, dict) and item.get("name") and isinstance(item.get("num_examples"), int):
+                        splits[str(item["name"])] = splits.get(str(item["name"]), 0) + item["num_examples"]
+        tags = d.get("tags")
+        out.append({"id": d.get("id"), "downloads": d.get("downloads") or 0,
+                    "likes": d.get("likes") or 0,
+                    "tags": [str(t) for t in tags[:6]] if isinstance(tags, list) else [],
+                    "splits": splits})
+    # Fill missing row counts from datasets-server concurrently (bounded wait so search stays fast).
+    missing = [item for item in out[:12] if not any(item["splits"].values())]
+
+    async def enrich(item: dict) -> None:
+        try:
+            info = await asyncio.wait_for(fetch_dataset_info(item["id"]), timeout=5)
+            if info and info.get("splits"):
+                item["splits"] = info["splits"]
+        except Exception:  # noqa: BLE001 - search must never fail because one dataset lookup did
+            pass
+
+    if missing:
+        await asyncio.gather(*(enrich(item) for item in missing))
+    return out

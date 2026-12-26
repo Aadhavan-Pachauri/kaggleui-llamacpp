@@ -139,6 +139,9 @@ export const api = {
     request<TrainJob>("/_kui/api/train/quantize", { method: "POST", body: json(body) }),
   trainStop: (id: string) => request(`/_kui/api/train/${id}/stop`, { method: "POST" }),
   trainLogs: (id: string) => request<{ lines: string[] }>(`/_kui/api/train/${id}/logs`),
+  datasetInfo: (id: string, split: string) =>
+    request<{ id: string; splits: Record<string, number>; rows: number | null }>(
+      `/_kui/api/train/dataset-info?id=${encodeURIComponent(id)}&split=${encodeURIComponent(split)}`),
   trainDatasetSearch: (q: string) =>
     request<{ datasets: { id: string; downloads: number; likes: number; tags?: string[]; splits?: Record<string, number> }[] }>(
       `/_kui/api/train/datasets/search?q=${encodeURIComponent(q)}`),
