@@ -877,9 +877,16 @@ def _write_state(state: AppState, status: str = "running") -> None:
         # notebook helper clears state.json before starting the updated server.
         tunnel.proc.save({"credentials": {"admin_token": state.auth.admin_token,
                                           "password": state.auth.password, "api_key": state.auth.api_key}})
+    public_url = state.main_url()
+    data_status = status
+    visible_url = public_url if status == "running" else None
+    # A tunnel failure must never hide a healthy server: expose the local URL instead.
+    if status == "tunnel_error" and public_url.startswith("http://127.0.0.1"):
+        data_status = "running"
+        visible_url = public_url
     data = {
-        "pid": os.getpid(), "version": __version__, "port": state.port, "status": status,
-        "url": state.main_url() if status == "running" else None,
+        "pid": os.getpid(), "version": __version__, "port": state.port, "status": data_status,
+        "url": visible_url,
         "process_started_at": psutil.Process().create_time(),
         "tunnel": (state.tunnels.get("main").info() if state.tunnels.get("main") else None),
         "admin_token": state.auth.admin_token,
@@ -907,11 +914,20 @@ async def _open_main_tunnel(state: AppState) -> bool:
     _write_state(state, "starting")
     url = await state.tunnels.wait_url("main", timeout=90)
     if not url:
-        _write_state(state, "tunnel_error")
+        main_tunnel = state.tunnels.get("main")
         log = state.paths.logs / "tunnel-main.log"
         tail = _log_tail(log)
-        print("[kaggleui] The public tunnel is not ready. Use kaggleui.restart_tunnel() to retry. "
-              f"Tunnel log: {log}" + (f"\n{tail}" if tail else ""), flush=True)
+        diag_url = getattr(main_tunnel, "url", None)
+        msg = ("[kaggleui] Public tunnel not confirmed yet (this does NOT stop KaggleUI). "
+               f"Local UI is available at {state.local_url()}. "
+               "Run kaggleui.restart_tunnel() later or check the tunnel log: "
+               f"{log}" + (f"\n{tail}" if tail else ""))
+        if diag_url:
+            msg += f"\nTunnel URL reported by cloudflared: {diag_url}"
+        print(msg, flush=True)
+        # Keep serving locally and keep the supervisor retrying; never kill startup for DNS/tunnel lag.
+        _write_state(state, "tunnel_error")
+        asyncio.create_task(_announce_tunnel_when_ready(state, main_tunnel))
         return False
     _write_state(state)
     if url and provider != "none":
@@ -919,6 +935,27 @@ async def _open_main_tunnel(state: AppState) -> bool:
         if result:
             print(f"[kaggleui] notification {result}", flush=True)
     return True
+
+
+async def _announce_tunnel_when_ready(state: AppState, tunnel) -> None:
+    """Background retry: when DNS/registration finally confirms, publish the public URL."""
+    for _ in range(60):
+        await asyncio.sleep(10)
+        if state.tunnels.get("main") is not tunnel or tunnel.status == "stopped":
+            return
+        if tunnel.url and tunnel.status == "up":
+            try:
+                url = await state.tunnels.wait_url("main", timeout=20)
+            except Exception:
+                url = None
+            if url:
+                _write_state(state)
+                print(f"[kaggleui] public tunnel ready: {url}", flush=True)
+                try:
+                    await notify.push(url, state.auth.admin_token)
+                except Exception:
+                    pass
+                return
 
 
 async def _startup(state: AppState) -> None:
@@ -969,10 +1006,18 @@ async def _startup(state: AppState) -> None:
         await suspend.resume_suspended(state)
     except Exception as exc:  # noqa: BLE001 - a broken snapshot must never block startup
         print(f"[kaggleui] Suspended-session restore failed: {exc}", flush=True)
-    if ready:
-        print(notify.card_text(state.main_url(), state.auth.admin_token,
-                              state.auth.password if state.settings.access.password_enabled else None,
-                              state.auth.api_key if state.settings.api.enabled else None), flush=True)
+    # Always surface a usable link, even if the public tunnel is not confirmed yet.
+    try:
+        _write_state(state)
+    except Exception:
+        pass
+    print(notify.card_text(state.main_url(), state.auth.admin_token,
+                           state.auth.password if state.settings.access.password_enabled else None,
+                           state.auth.api_key if state.settings.api.enabled else None), flush=True)
+    if not ready:
+        print("[kaggleui] Server is running locally; public tunnel will be announced when it confirms. "
+              "On notebook runtimes (Colab/Kaggle) also try opening the trycloudflare URL from the tunnel log - "
+              "it often works in your browser before local DNS resolves.", flush=True)
 
 
 def response_json(data) -> Response:

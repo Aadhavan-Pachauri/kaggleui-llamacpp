@@ -301,13 +301,17 @@ def launch(preset=None, *, block: bool = True, tunnel: str | None = None, port: 
             raise RuntimeError("KaggleUI exited during startup; see the log above.")
         state = _read_state(paths)
         if state and state.get("status") == "tunnel_error":
-            print(_tail(paths.logs / "server.log"))
-            print(_tail(paths.logs / "tunnel-main.log"))
-            raise RuntimeError("The public tunnel didn't connect. Run kaggleui.restart_tunnel() to retry.")
+            # Server is alive; the public tunnel just has not confirmed yet (Colab DNS lag is common).
+            # Surface the local URL instead of killing a healthy server.
+            durable = _read_state(paths)
+            if durable and durable.get("url"):
+                state = durable
+                break
+            print(_tail(paths.logs / "server.log", 20))
         if state and state.get("status") == "running" and state.get("url"):
             break
         time.sleep(0.5)
-    if not state or state.get("status") != "running" or not state.get("url"):
+    if not state or not state.get("url"):
         proc.terminate()
         print(_tail(paths.logs / "server.log"))
         raise RuntimeError("KaggleUI didn't start within 3 minutes.")

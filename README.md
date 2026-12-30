@@ -129,11 +129,14 @@ Open the printed `https://…modal.run` URL (the admin token is printed in the c
 
 ## Run it on Google Colab
 
-One-liner cell (works on a totally fresh runtime; persistence auto-resolves — Google Drive when mounted, else `/content`):
+Mount Drive first if you want persistence, then run the one-liner:
 
 ```python
+from google.colab import drive; drive.mount('/content/drive')
 !git clone -q https://github.com/Aadhavan-Pachauri/kaggleui-llamacpp.git && cd kaggleui-llamacpp && pip install -q -e . ninja && KAGGLEUI_PERSIST=1 python3 -c "import kaggleui; kaggleui.launch()"
 ```
+
+No Drive? Skip the mount — the same one-liner still works; the home just becomes session-local `/content/kaggleui` (use **Stop & save** for cross-runtime restores). Tunnel behavior: the public Cloudflare URL is handled by `kaggleui.launch()` itself; if Colab DNS lags registration, the UI now stays up on the local URL and announces the public link when it confirms instead of aborting.
 
 Notes for Colab: mount Drive first (`from google.colab import drive; drive.mount('/content/drive')`) and KaggleUI's persistent home becomes `/content/drive/MyDrive/kaggleui` (models/state survive runtime resets; venvs/builds on Drive are slower than local disk, which is the trade-off — broken Drive venvs are detected and recreated automatically, and the HF cache stores real files instead of symlinks there). Without Drive, everything is session-local — use **Stop & save** to a Kaggle Dataset/S3 and `bash restore.sh` next time (Colab has internet, so dataset downloads and Cloudflare tunnels work the same). Hardening for Colab's quirks: the server **autosnapshots every ~60 s** while anything is running and again on any graceful shutdown, so even a runtime disconnect/kill resumes deployments + training (from checkpoint) on the next launch — an explicit `kaggleui.stop()` clears the snapshot instead. Free Colab T4 (16 GB) runs models normally; smaller GPUs get the same single-model + layer-cap treatment as the 8 GB mode.
 

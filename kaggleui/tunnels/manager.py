@@ -145,12 +145,13 @@ class TunnelManager:
             t = self.tunnels.get(name)
             if t and t.url and t.status == "up":
                 if t.provider == "cloudflare":
+                    # Best-effort only: Colab/Kaggle DNS can lag registration while the public
+                    # hostname already works from the user's browser. Never block readiness on DNS.
                     try:
                         await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-                            urlsplit(t.url).hostname, 443, type=socket.SOCK_STREAM), timeout=3)
+                            urlsplit(t.url).hostname, 443, type=socket.SOCK_STREAM), timeout=1.5)
                     except (OSError, asyncio.TimeoutError):
-                        await asyncio.sleep(0.5)
-                        continue
+                        pass
                 return t.url
             if t and t.status == "error" and t.restarts >= 3:
                 return None
